@@ -34,6 +34,8 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // Past this line only a BLOODSHOT_EXPORT function is visible outside the linked image (err_shared.h).
@@ -455,7 +457,17 @@ bool bs_cinema_encode_tex(
     }
     BsCinemaGpu g;
     bool glow = false;
-    if (!cn_prepare_gpu(params, width, height, grain_seed, &g, &glow, ink != nil)) {
+    // The linear negative gets exactly one dispersion, one halation and
+    // one set of spikes. Display-referred canvases keep the portable grade.
+    float prefix[BS_CINEMA_SLOTS];
+    const bool print = ink && (params[BS_PRINT_CA]>0 || params[BS_PRINT_HALATION]>0 || params[BS_PRINT_DIFFRACTION]>0);
+    if (print) {
+        memcpy(prefix,params,sizeof(prefix));
+        if (params[BS_PRINT_CA]>0) prefix[BS_CINEMA_CA]=0;
+        if (params[BS_PRINT_HALATION]>0) prefix[BS_CINEMA_HALATION]=0;
+        if (params[BS_PRINT_DIFFRACTION]>0) prefix[BS_CINEMA_STAR]=0;
+    }
+    if (!cn_prepare_gpu(print ? prefix : params, width, height, grain_seed, &g, &glow, ink != nil)) {
         if (out_noop) *out_noop = true;
         return true;
     }
@@ -464,8 +476,23 @@ bool bs_cinema_encode_tex(
     pthread_mutex_lock(&g_cn_mu);
     g.q[2] = separated_star ? 1u : 0u;
     if (ink && glow) g.pos[3] = fmaxf(1.0f, g.pos[3]);
-    const bool ok = cn_encode_locked(cb, src_srgb, ink, dst_unorm, &g, glow, params[BS_CINEMA_SIGMA], opt_wing, opt_core, err_buf, err_cap);
+    if (print) src_srgb = bs_print_encode(cb,src_srgb,params,err_buf,err_cap);
+    const bool ok = src_srgb && cn_encode_locked(cb, src_srgb, ink, dst_unorm, &g, glow,
+        params[BS_CINEMA_SIGMA], opt_wing, opt_core, err_buf, err_cap);
     pthread_mutex_unlock(&g_cn_mu);
+    if (ok && getenv("BLOODSHOT_GPU_INFO") != NULL) {
+        const bool linear = ink != nil;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status != MTLCommandBufferStatusCompleted) return;
+            const double dt = done.GPUEndTime - done.GPUStartTime;
+            const double ms = dt > 0.0 ? dt * 1.0e3 : 0.0;
+            pthread_mutex_lock(&g_cn_mu);
+            g_cn_gpu_ns = dt > 0.0 ? (uint64_t)(dt * 1.0e9) : 0uLL;
+            pthread_mutex_unlock(&g_cn_mu);
+            fprintf(stderr, "cinema: grade %ux%u %s grade_ms=%.2f\n",
+                    width, height, linear ? "linear" : "display", ms);
+        }];
+    }
     return ok;
 }
 
@@ -507,6 +534,10 @@ BLOODSHOT_EXPORT uint64_t bloodshot_cinema_post_slice(
                 if (encoded && bs_metal_finish(cb, "CinemaGrade command buffer failed", g_cn_err, sizeof(g_cn_err))) {
                     const double dt = cb.GPUEndTime - cb.GPUStartTime;
                     g_cn_gpu_ns = dt > 0.0 ? (uint64_t)(dt * 1.0e9) : 0uLL;
+                    if (getenv("BLOODSHOT_GPU_INFO") != NULL) {
+                        fprintf(stderr, "cinema: grade %ux%u slice grade_ms=%.2f\n",
+                                width, height, dt > 0.0 ? dt * 1.0e3 : 0.0);
+                    }
                     bs_shared_tex_download(&g_cn_dst, bgra_ptr, reg);
                     ok = 1uLL;
                 }

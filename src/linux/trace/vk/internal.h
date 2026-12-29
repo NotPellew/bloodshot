@@ -64,7 +64,7 @@ typedef struct {
   Accel top;
 } Geometry;
 typedef struct {
-  uint64_t owner,version;
+  uint64_t owner,version,sky_stamp;
   int sky;
   unsigned offset;
   VkImage image;

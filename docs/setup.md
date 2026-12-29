@@ -102,6 +102,15 @@ blood run tools/linux_proof.blood
   shutter. Some effects and grades still use CPU passes. The custom stamp path
   translates the project's rectangular kernel subset to GLSL for `glslc`;
   it doesn't compile arbitrary Metal programs.
+* Under WSL2, set `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` (or `true`) to
+  let the headless `wgpu-native` compute tracer see non-conformant Vulkan
+  adapters such as Mesa Dozen instead of only `llvmpipe`. It is off by default,
+  and non-conformant drivers may have missing or broken features.
+* For `Scene3D`, `BLOODSHOT_TRACE=auto` (default, or unset) automatically falls
+  back from `wgpu` to the CPU path tracer (all `60/60` `BsMatExt` words,
+  `Medium3D`/`Vol3D` and analytic `SphereCloud3D`) whenever a scene uses
+  `SphereCloud3D`, active `Medium3D` or active `MatExt`. Explicit
+  `BLOODSHOT_TRACE=wgpu` fails with an error instead of dropping them.
 * `project preview` serves BGRA, PNG and JPEG over JSONL, and with
   `--engine metal` (macOS only) short silent pieces of video:
   `{"at":120,"frames":30,"out":"piece.mp4"}` writes fragmented 10-bit HEVC that
@@ -177,9 +186,15 @@ source target/win/env.sh
 
 - **GPU backend selection.** Set `BLOODSHOT_WGPU_BACKEND` to `auto` (default),
   `vulkan` or `d3d12`. `auto` prefers Vulkan so large WGSL and SPIR-V compute
-  shaders avoid FXC, while choosing D3D12 when it offers a higher-tier adapter
-  (using `dxcompiler.dll` when found on an absolute `PATH` entry and falling
-  back to FXC). Set `BLOODSHOT_GPU_INFO=1` (any set value) to log the selected
+  shaders avoid FXC, while choosing D3D12 when `dxcompiler.dll` is found (on
+  an absolute `PATH` entry, beside the executable, or in the system directory)
+  and D3D12 offers a higher-tier adapter. When D3D12 falls back to FXC as the
+  only available backend, `Scene3D` falls back to CPU tracing under
+  `BLOODSHOT_TRACE=auto` (and fails with a DXC diagnostic under
+  `BLOODSHOT_TRACE=wgpu`). Scenes using `SphereCloud3D`, active `Medium3D` or
+  active `MatExt` likewise fall back to the CPU tracer under
+  `BLOODSHOT_TRACE=auto` (and fail with an error under `BLOODSHOT_TRACE=wgpu`).
+  Set `BLOODSHOT_GPU_INFO=1` (any set value) to log the selected
   adapter and GPU diagnostics to stderr.
 - **Video encoding.** `--backend ffmpeg` uses software encoding (`libx264` /
   `libx265`, requires the `gpl` FFmpeg build); `--backend nvenc` and
@@ -241,10 +256,11 @@ participating air, mist, plumes, grooms, stars, terrain, regolith, pane and
 shell optics, dispersion, rough or scattering transmission, subsurface
 scattering, fibers, fuzz, procedural detail, weathering, wetness, print and
 parallax. Auxiliary coat and occlusion maps require ordinary instances.
-On these platforms **alpha maps require direct Vulkan**. Ordinary instances
-use linear red coverage: a positive cutoff keeps values at or above the
-cutoff; zero samples fractional coverage. Unsupported combinations fail
-instead of tracing opaque surfaces. Holdouts remain unsupported.
+Alpha maps run on direct Vulkan (ordinary unpainted instances) and on the CPU
+tracer; `auto` falls back to CPU when Vulkan is unavailable, and `wgpu` rejects
+them. Ordinary instances use linear red coverage: a positive cutoff keeps values
+at or above the cutoff; zero samples fractional coverage. Holdouts fall back to
+CPU.
 
 The driver pipeline cache lives in `${XDG_CACHE_HOME:-$HOME/.cache}/bloodshot/vk-pso/`
 or `%LOCALAPPDATA%\bloodshot\vk-pso\`. Device, driver, cache UUID and shader

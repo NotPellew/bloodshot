@@ -4,6 +4,7 @@
 #include "../mac/err_shared.h"
 #include "effects.h"
 #include "layer_map.h"
+#include "rows.h"
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
@@ -71,29 +72,34 @@ static const float k_srgb_lin[256] = {
 static float lin(float t) {
   return t <= .04045f ? t / 12.92f : powf((t + .055f) / 1.055f, 2.4f);
 }
-static uint8_t byte(float t) { return (uint8_t)(255.f * unit(t) + .5f); }
 static Pixel load(const uint8_t *b) {
   return (Pixel){k_srgb_lin[b[2]], k_srgb_lin[b[1]], k_srgb_lin[b[0]],
                  b[3] / 255.f};
 }
-static inline Pixel clamp01_px(Pixel v) {
-  return (Pixel){fminf(fmaxf(v[0], 0.f), 1.f), fminf(fmaxf(v[1], 0.f), 1.f),
-                 fminf(fmaxf(v[2], 0.f), 1.f), fminf(fmaxf(v[3], 0.f), 1.f)};
+static inline float clamp01_f(float x) {
+  return x > 0.f ? (x < 1.f ? x : 1.f) : 0.f;
 }
-static void store(uint8_t *b, Pixel v) {
+static inline Pixel clamp01_px(Pixel v) {
+  return (Pixel){clamp01_f(v[0]), clamp01_f(v[1]),
+                 clamp01_f(v[2]), clamp01_f(v[3])};
+}
+// Vectorized IEC 61966-2-1 linear-to-sRGB fit (max error < 7e-7 across [0, 1]).
+static inline Pixel encode_srgb_px(Pixel v) {
   Pixel c = clamp01_px(v);
   Pixel s = __builtin_elementwise_sqrt(__builtin_elementwise_sqrt(c));
   Pixel p = ((((((-0.0719658426f * s + 0.376334839f) * s - 0.865389785f) * s + 1.17733616f) * s - 1.13820809f) * s +
       1.45586885f) * s + 0.124537033f) * s - 0.0585134138f;
-  Pixel e = {c.b < .0031308f ? 12.92f * c.b : p.b,
-             c.g < .0031308f ? 12.92f * c.g : p.g,
-             c.r < .0031308f ? 12.92f * c.r : p.r,
-             c.a};
-  e = clamp01_px(e) * 255.f + .5f;
-  b[0] = (uint8_t)e[0];
-  b[1] = (uint8_t)e[1];
-  b[2] = (uint8_t)e[2];
-  b[3] = (uint8_t)e[3];
+  return clamp01_px((Pixel){c.r < .0031308f ? 12.92f * c.r : p.r,
+                            c.g < .0031308f ? 12.92f * c.g : p.g,
+                            c.b < .0031308f ? 12.92f * c.b : p.b,
+                            c.a});
+}
+static void store(uint8_t *b, Pixel v) {
+  Pixel e = encode_srgb_px(v) * 255.f + .5f;
+  b[0] = (uint8_t)e.b;
+  b[1] = (uint8_t)e.g;
+  b[2] = (uint8_t)e.r;
+  b[3] = (uint8_t)e.a;
 }
 static float dot(RGB a, RGB b) {
   RGB t = a * b;
@@ -282,6 +288,37 @@ static void project(Plane a, Pixel *tmp, const float *p) {
 #include "fx_glow.h"
 #include "fx_wrap.h"
 #include "fx_surface.h"
+typedef struct {
+  Pixel *dst;
+  const Pixel *src;
+  int w, sw, pad;
+} ShadowPadJob;
+static void shadow_pad_row(void *ctx, unsigned yi) {
+  const ShadowPadJob *j = ctx;
+  memcpy(j->dst + (size_t)((int)yi + j->pad) * j->sw + j->pad,
+         j->src + (size_t)yi * j->w, (size_t)j->w * sizeof(Pixel));
+}
+typedef struct {
+  Plane a, shadow;
+  int pad;
+  float dx, dy, opacity;
+  Pixel tint;
+  bool shadow_only;
+} ShadowCompJob;
+static void shadow_comp_row(void *ctx, unsigned yi) {
+  const ShadowCompJob *j = ctx;
+  const int y = (int)yi, w = j->a.w, pad = j->pad;
+  const Plane shadow = j->shadow;
+  const float dx = j->dx, sy = (float)(pad + y) - j->dy, opacity = j->opacity;
+  const Pixel tint = j->tint;
+  const bool shadow_only = j->shadow_only;
+  Pixel *restrict row = j->a.v + (size_t)y * w;
+  for (int x = 0; x < w; x++) {
+    Pixel fg = shadow_only ? (Pixel){0} : row[x];
+    float alpha = bilinear(shadow, (float)(pad + x) - dx, sy).a * opacity;
+    row[x] = fg + tint * alpha * (1 - fg.a);
+  }
+}
 static bool apply(Plane a, Pixel *tmp, const float *p, float amount, const FxInputs *inputs) {
   if (p[0]==18) return surface_warp(a,tmp,p,inputs);
   if (p[0]==10) return layer_glow(a,tmp,p,amount);
@@ -310,20 +347,33 @@ static bool apply(Plane a, Pixel *tmp, const float *p, float amount, const FxInp
     // Keep the filter halo outside the viewport until after the shift.
     int pad = ceilf(1.5f * p[1]) + ceilf(p[2]) + 1;
     int sw = a.w + 2 * pad, sh = a.h + 2 * pad;
-    Pixel *copy = calloc(2ull * sw * sh, sizeof(Pixel));
+    size_t sn = (size_t)sw * (size_t)sh;
+    float sigma = p[1] * .5f;
+    bool do_spread = p[2] != 0.f, do_blur = sigma > .0001f;
+    Pixel *copy = calloc((do_spread || do_blur ? 2u : 1u) * sn, sizeof(Pixel));
     if (!copy)
       return false;
-    for (int y = 0; y < a.h; y++)
-      memcpy(copy + (y + pad) * sw + pad, a.v + y * a.w, a.w * sizeof(Pixel));
+    bool par = (uint64_t)a.w * (uint64_t)a.h >= 32768u;
+    ShadowPadJob pj = {copy, a.v, a.w, sw, pad};
+    if (par) bs_rows((unsigned)a.h, shadow_pad_row, &pj);
+    else for (unsigned y = 0; y < (unsigned)a.h; y++)
+      shadow_pad_row(&pj, y);
     Plane shadow = {copy, sw, sh};
-    matte(shadow, copy + sw * sh, -p[2], 0, 0);
-    blur(shadow, copy + sw * sh, p[1] * .5f, false);
-    for (int i = 0; i < n; i++) {
-      Pixel fg = p[9] ? (Pixel){0} : a.v[i];
-      float alpha =
-          bilinear(shadow, pad + i % a.w - p[3], pad + i / a.w - p[4]).a * p[8];
-      a.v[i] = fg + (Pixel){p[5], p[6], p[7], 1} * alpha * (1 - fg.a);
+    Pixel *scratch = (do_spread || do_blur) ? copy + sn : NULL;
+    if (do_spread) {
+      Pixel *out = matte_into(shadow, scratch, -p[2], 0, 0);
+      if (out != shadow.v) {
+        scratch = shadow.v;
+        shadow.v = out;
+      }
     }
+    if (do_blur)
+      blur(shadow, scratch, sigma, false);
+    ShadowCompJob cj = {a, shadow, pad, p[3], p[4], p[8],
+                        (Pixel){p[5], p[6], p[7], 1}, p[9] != 0.f};
+    if (par) bs_rows((unsigned)a.h, shadow_comp_row, &cj);
+    else for (unsigned y = 0; y < (unsigned)a.h; y++)
+      shadow_comp_row(&cj, y);
     free(copy);
     return true;
   }
@@ -387,7 +437,7 @@ static float blend(unsigned mode, float b, float s) {
 }
 // Reuse up to 32 MiB per slot (covers 1920x1080 RGBA32F) to avoid repeated
 // mmap/page-fault/munmap churn; larger canvases use transient malloc/free.
-// Slot 0: stack() scratch. Slot 1: composite/optics src. Slot 2: lens mid.
+// Slot 0: stack() scratch. Slot 1: composite/optics src. Slot 2: lens mid / cinema glow.
 enum { LAYER_SCRATCH_SLOTS = 3, LAYER_SCRATCH_CAP = 2u << 20 };
 static _Thread_local struct {
   Pixel *ptr;
@@ -416,6 +466,8 @@ static bool stack(Plane a, const float *fx, uint64_t len, float sigma, const FxI
   if (error) return reject(error);
   if (!(sigma >= 0 && sigma <= 125)) return reject("invalid layer blur radius");
   if (!len && !sigma) return true;
+  for (unsigned i = 0; i < plan.count; ++i)
+    if (fx[16*i] == 15 && !check_lut(fx + 16*i, inputs)) return false;
   bool tmp_owned = false;
   Pixel *tmp = layer_buf_get(0, (size_t)a.w * (size_t)a.h, &tmp_owned);
   if (!tmp) return reject("layer scratch allocation failed");
@@ -428,6 +480,70 @@ static bool stack(Plane a, const float *fx, uint64_t len, float sigma, const FxI
   layer_buf_put(tmp, tmp_owned);
   if (!ok && !diagnostic[0]) return reject("layer effect failed");
   return ok;
+}
+typedef struct {
+  Pixel *dst;
+  const uint8_t *src;
+  unsigned w;
+} LoadJob;
+static void load_row(void *ctx, unsigned y) {
+  const LoadJob *j = ctx;
+  size_t off = (size_t)y * j->w;
+  Pixel *restrict dst = j->dst + off;
+  const uint8_t *restrict src = j->src + 4 * off;
+  for (unsigned x = 0; x < j->w; x++)
+    dst[x] = load(src + 4 * x);
+}
+static void load_plane(Plane a, const uint8_t *src) {
+  LoadJob job = {a.v, src, (unsigned)a.w};
+  if ((uint64_t)a.w * (uint64_t)a.h >= 32768u)
+    bs_rows((unsigned)a.h, load_row, &job);
+  else
+    for (unsigned y = 0; y < (unsigned)a.h; y++)
+      load_row(&job, y);
+}
+typedef struct {
+  Plane a;
+  uint8_t *dst;
+  const float *pose;
+  unsigned w, mode;
+  bool has_mode, blurred;
+} CompJob;
+static void comp_row(void *ctx, unsigned yi) {
+  const CompJob *j = ctx;
+  const Plane a = j->a;
+  const float *pose = j->pose;
+  // Copy pose scalars into locals so uint8_t writes to row_dst cannot alias them.
+  const float p0 = pose[0], p5 = pose[5], p6 = pose[6], p7 = pose[7];
+  const float p10 = pose[10], p12 = pose[12], p14 = pose[14];
+  const unsigned w = j->w, mode = j->mode;
+  const bool has_mode = j->has_mode, blurred = j->blurred;
+  float y = (float)yi + .5f - p6 - pose[1];
+  float uy = pose[11] * y, vy = pose[13] * y;
+  uint8_t *restrict row_dst = j->dst + 4 * ((size_t)yi * w);
+  for (unsigned xi = 0; xi < w; xi++) {
+    float x = (float)xi + .5f - p5 - p0;
+    float u = p10 * x + uy + p5 - .5f;
+    float v = p12 * x + vy + p6 - .5f;
+    Pixel f = layer_sample(a, u, v, p14, blurred);
+    // store(load(b)) is the identity for every 8-bit BGRA value, and pose[7]
+    // is finite in [0, 1], so a +0.0f sample leaves row_dst unchanged.
+    if (pixel_is_zero(f)) continue;
+    for (int ch = 0; ch < 3; ch++)
+      f[ch] = !has_mode ? unit(f[ch]) : fmaxf(0, f[ch]);
+    f.a = unit(f.a);
+    // Add (4) accepts pure-emissive premultiplied light (alpha 0, RGB > 0) such as
+    // additive shader stamps; other modes may divide by f.a and require f.a > 0.
+    if (has_mode && !f.a && (mode != 4u || !(f.r > 0.f || f.g > 0.f || f.b > 0.f)))
+      continue;
+    f *= p7;
+    Pixel b = load(row_dst + 4 * xi);
+    if (has_mode && b.a * f.a > 0) {
+      for (int k = 0; k < 3; k++)
+        f[k] += b.a * (f.a * blend(mode, b[k] / b.a, f[k] / f.a) - f[k]);
+    }
+    store(row_dst + 4 * xi, f + b * (1 - f.a));
+  }
 }
 uint64_t bloodshot_layer_composite_slice(uint8_t *dst, uint64_t nd,
                                             const uint8_t *src, uint64_t ns,
@@ -446,9 +562,7 @@ uint64_t bloodshot_layer_composite_slice(uint8_t *dst, uint64_t nd,
   Plane a = {layer_buf_get(1, (size_t)w * (size_t)h, &a_owned), (int)w, (int)h};
   if (!a.v)
     return reject("cannot allocate Linux layer");
-  size_t total = (size_t)w * (size_t)h;
-  for (size_t i = 0; i < total; i++)
-    a.v[i] = load(src + 4 * i);
+  load_plane(a, src);
   if (!stack(a, fx, len, pose[8], NULL)) {
     layer_buf_put(a.v, a_owned);
     return 0;
@@ -457,30 +571,12 @@ uint64_t bloodshot_layer_composite_slice(uint8_t *dst, uint64_t nd,
     layer_buf_put(a.v, a_owned);
     return reject("LayerComp compute encoder unavailable");
   }
-  const unsigned mode = (unsigned)pose[9];
-  const bool has_mode = pose[9] != 0.f, blurred = pose[8] > 0.f;
-  for (unsigned yi = 0; yi < h; yi++) {
-    float y = (float)yi + .5f - pose[6] - pose[1];
-    float uy = pose[11] * y, vy = pose[13] * y;
-    uint8_t *row_dst = dst + 4 * ((size_t)yi * w);
-    for (unsigned xi = 0; xi < w; xi++) {
-      float x = (float)xi + .5f - pose[5] - pose[0];
-      float u = pose[10] * x + uy + pose[5] - .5f;
-      float v = pose[12] * x + vy + pose[6] - .5f;
-      Pixel f = layer_sample(a, u, v, pose[14], blurred);
-      Pixel b = load(row_dst + 4 * xi);
-      for (int ch = 0; ch < 3; ch++)
-        f[ch] = !has_mode ? unit(f[ch]) : fmaxf(0, f[ch]);
-      f.a = unit(f.a);
-      if (has_mode && !f.a) continue;
-      f *= pose[7];
-      if (has_mode && b.a * f.a > 0) {
-        for (int k = 0; k < 3; k++)
-          f[k] += b.a * (f.a * blend(mode, b[k] / b.a, f[k] / f.a) - f[k]);
-      }
-      store(row_dst + 4 * xi, f + b * (1 - f.a));
-    }
-  }
+  CompJob job = {a, dst, pose, w, (unsigned)pose[9], pose[9] != 0.f, pose[8] > 0.f};
+  if ((uint64_t)w * h >= 16384u)
+    bs_rows(h, comp_row, &job);
+  else
+    for (unsigned yi = 0; yi < h; yi++)
+      comp_row(&job, yi);
   layer_buf_put(a.v, a_owned);
   return 1;
 }
@@ -488,8 +584,7 @@ bool bs_filter_linear(void *rgba, const uint8_t *source, unsigned w, unsigned h,
                       const float *fx, uint64_t len, float sigma, const FxInputs *inputs) {
   Plane a = {rgba, w, h};
   if (source)
-    for (unsigned i = 0; i < w*h; ++i)
-      a.v[i] = load(source + 4*i);
+    load_plane(a, source);
   return stack(a, fx, len, sigma, inputs);
 }
 #include "optics.h"

@@ -30,8 +30,8 @@ static_assert(__builtin_offsetof(Camera, target) == 16 && __builtin_offsetof(Cam
               __builtin_offsetof(Camera, grid) == 240 && __builtin_offsetof(Camera, temporal) == 256 &&
               __builtin_offsetof(Camera, bank) == 272 && __builtin_offsetof(Camera, aerosol) == 288 &&
               __builtin_offsetof(Camera, extent) == 304, "Camera ABI offsets");
-struct TraceExtra { float4 fog0, fog1, fog2; };
-static_assert(sizeof(TraceExtra) == 48, "TraceExtra ABI");
+struct TraceExtra { float4 fog0, fog1, fog2, pupil, fog3, fog4, air0, air1; };
+static_assert(sizeof(TraceExtra) == 128, "TraceExtra ABI");
 struct Net { uint4 a,b,c; };
 // Active as well as inactive branches are constant in the trace PSO.
 // The control pipeline and non-trace entry points inspect the packet.
@@ -39,6 +39,26 @@ bool temporal_filter(constant Camera &c) { return runtime_features ? c.temporal.
 bool spatial_filter(constant Camera &c) { return runtime_features ? c.quality.z>0 : has_filter; }
 bool split_glass(constant Camera &c) { return runtime_features ? c.shutter.z>0 : has_split; }
 bool probe_grid(constant Camera &c) { return runtime_features ? c.grid.w>0 : has_probes; }
+float probe_weight(constant Camera &c, float3 pos, float3 n) {
+    if (!probe_grid(c)) return 0.f;
+    float3 coord = (pos - c.lattice.xyz) / c.lattice.w + .16f * n;
+    float3 upper = max(float3(0.f), c.grid.xyz - 1.f);
+    float3 clamped = clamp(coord, float3(0.f), upper);
+    return 1.f - smoothstep(.5f, 1.5f, length(coord - clamped));
+}
+uint lamp_ignore(device const Object &lamp) {
+    float k = lamp.finish.w;
+    return (k == 1 || k == 2 || k == 3 || k == 7 || k == 8) ? uint(lamp.cone.w) : 0u;
+}
+constant uint kLightGroupCount = 8u;
+struct LightGroups { float3 g[kLightGroupCount]; };
+inline uint object_light_group(device const Object &o) {
+    if (!write_light_groups) return 0u;
+    return (o.finish.w >= 0.f || o.finish.w == -3.f) ? ((uint(o.origin.w) >> 10u) & 7u) : 0u;
+}
+inline void lg_add(thread LightGroups *lg, uint group, float3 power) {
+    if (write_light_groups && lg) lg->g[group & 7u] += power;
+}
 bool key_light(constant Camera &c) { return runtime_features ? c.tuning.w>0 : has_sun; }
 bool winsorize(constant Camera &c) { return runtime_features ? c.limits.x>0 : has_knee; }
 constant float pi = M_PI_F;
@@ -130,6 +150,7 @@ float2 pupil(float2 u, float blades, float turn) {
 struct Lens {
     float3 eye, fwd, right, up;
     float slope, focus, radius;
+    float2 shift; // principal ray offset in raster units divided by image size
 };
 Lens lens_at(constant Camera &c, float time) {
     float t=has_motion && c.closeEye.w>0 ? time : 0;
@@ -157,11 +178,56 @@ Lens lens_at(constant Camera &c, float time) {
             }
         }
     }
-    return Lens{e.xyz,f,right,cross(right,f),e.w,target.w,mix(c.sky.w,c.shutter.x,t)};
+    return Lens{e.xyz,f,right,cross(right,f),e.w,target.w,mix(c.sky.w,c.shutter.x,t),c.tuning.xy*float2(1,-1)};
 }
 float3 film_axis(Lens l,float2 p,float2 size) {
-    float2 uv=(p-.5f*size)*float2(2,-2)*l.slope/size.y;
+    float2 uv=(p-.5f*size+l.shift*size)*float2(2,-2)*l.slope/size.y;
     return l.fwd+l.right*uv.x+l.up*uv.y;
+}
+
+// Both the initial ray and a refilled path lane must sample the same lens.
+struct PupilRay { float3 offset, dir; float flux; };
+inline PupilRay through_pupil(Lens l, constant Camera &c, float4 optics,
+                              float2 p, float2 size, float2 u) {
+    float3 axis=film_axis(l,p,size);
+    float2 disk=0;
+    float flux=1;
+    if (l.radius>0) {
+        if (optics.x>0) {
+            // A second circular stop walks across the exit pupil with the
+            // chief ray's field tangent. Keep the origin inside both stops.
+            float2 field=(p-.5f*size+l.shift*size)*float2(2,-2)/length(size);
+            float2 d=field*min(.60f*optics.x,.95f/max(length(field),1e-6f));
+            float2 rim=pupil(float2(u.x,1),c.bank.z,c.bank.w);
+            float t;
+            if (c.bank.z<3) {
+                // Equal circles: sample about their midpoint for low variance.
+                // The nearer of the two rims bounds each radial sector.
+                float b=abs(dot(rim,d))*.5f;
+                t=sqrt(1.f-.25f*dot(d,d)+b*b)-b;
+                disk=rim*(sqrt(u.y)*t)-.5f*d;
+            } else {
+                // Fan triangle: intersect its radial segment with |t*rim+d|=1.
+                float a=dot(rim,rim), b=dot(rim,d);
+                t=min(1.f,(sqrt(b*b+a*(1.f-dot(d,d)))-b)/a);
+                disk=rim*(sqrt(u.y)*t);
+            }
+            // Area Jacobian of the clipped sector. No rejection, singular
+            // inverse-area gain or extra random dimensions at the corners.
+            flux=t*t;
+        } else disk=pupil(u,c.bank.z,c.bank.w);
+        disk.x*=optics.y;
+        disk*=l.radius;
+    }
+    float3 offset=l.right*disk.x+l.up*disk.y;
+    // Intersect the pinhole ray with z = focus + dot(slope,xy).
+    // Multiply through by the denominator: even a grazing ray through
+    // the tilted focal plane has a well-defined direction at infinity.
+    if (any(optics.zw!=0)) {
+        float2 xy=float2(dot(axis,l.right),dot(axis,l.up));
+        return PupilRay{offset,normalize(axis*l.focus-offset*(1.f-dot(xy,optics.zw))),flux};
+    }
+    return PupilRay{offset,normalize(axis*l.focus-offset),flux};
 }
 float uniform01(uint key) { return (float(hash32(key)>>9)+.5f)*0x1p-23f; }
 
@@ -269,11 +335,17 @@ constant uint kCausticHashSlots = 1u << 20;
 constant uint kCausticHashMask = kCausticHashSlots - 1u;
 constant uint kCausticHashProbes = 8u;
 
-inline uint caustic_normal_bucket(float3 ng) {
-    float3 a = abs(ng);
-    if (a.x >= a.y && a.x >= a.z) return ng.x < 0.f ? 1u : 0u;
-    if (a.y >= a.z) return ng.y < 0.f ? 3u : 2u;
-    return ng.z < 0.f ? 5u : 4u;
+// Overlap band for the 6 signed-axis normal buckets, as |n[ax]| / max(|n|).
+// Lookup blends faces smoothly above kCausticReadRatio (~36.9..53.1 deg across
+// a 45 deg seam); deposit fills a wider guard band above kCausticDepositRatio
+// (~21.8..68.2 deg) so bilinear neighbors stay full, while cardinal 0/90 deg
+// receivers still touch a single bucket with no cross-talk.
+constant float kCausticDepositRatio = 0.40f;
+constant float kCausticReadRatio = 0.75f;
+
+inline float3 caustic_axis_weights(float3 a, float amax) {
+    float3 w = smoothstep(float3(kCausticReadRatio), float3(1.f), a / amax);
+    return w / (w.x + w.y + w.z);
 }
 // Chain non-linear hash32 mixes per axis: plain XOR of (coord * odd_prime)
 // cancels two's-complement negation on pairs of odd coordinates ((-x, -z) == (x, z)).
@@ -300,22 +372,24 @@ inline float3 caustic_hash_read(device const uint4 *table, int3 c, uint nb) {
     }
     return float3(0.f);
 }
-// Bilinear in the two tangent axes of the dominant geometric-normal face,
-// summing the two nearest slices along the normal axis so flat receivers on
-// an exact cell boundary (such as y == 0) never split or lose photon energy.
 inline int3 caustic_cell_coord(uint ax, int cu, int cv, int ck) {
     if (ax == 0u) return int3(ck, cu, cv);
     if (ax == 1u) return int3(cv, ck, cu);
     return int3(cu, cv, ck);
 }
-inline float3 caustic_hash_lookup(device const uint4 *table, float3 pos, float3 ng, float cell) {
-    uint nb = caustic_normal_bucket(ng);
-    uint ax = nb >> 1u;
-    float3 q = pos / cell;
+// Bilinear in the two tangent axes of one signed geometric-normal face. Each
+// neighbor column projects onto the receiver's tangent plane and sums the two
+// nearest normal-axis slices (three when tilted so a sloped cell stays covered),
+// keeping both exact cell boundaries (such as y == 0) and sloped walls lossless.
+inline float3 caustic_hash_lookup_face(device const uint4 *table, float3 q, float3 n, uint ax) {
+    float nn = ax == 0u ? n.x : (ax == 1u ? n.y : n.z);
+    uint nb = (ax << 1u) | (nn < 0.f ? 1u : 0u);
     float qn = ax == 0u ? q.x : (ax == 1u ? q.y : q.z);
-    float2 quv = (ax == 0u ? q.yz : (ax == 1u ? q.zx : q.xy)) - 0.5f;
-    int k0 = int(floor(qn));
-    int k1 = (qn - float(k0)) < 0.5f ? k0 - 1 : k0 + 1;
+    float2 quv0 = ax == 0u ? q.yz : (ax == 1u ? q.zx : q.xy);
+    float2 nuv = ax == 0u ? n.yz : (ax == 1u ? n.zx : n.xy);
+    float2 slope = nuv / nn;
+    bool threeSlice = 0.5f * (abs(slope.x) + abs(slope.y)) > 0.25f;
+    float2 quv = quv0 - 0.5f;
     int2 i0 = int2(floor(quv));
     float2 f = quv - float2(i0);
     float3 sum = float3(0.f);
@@ -324,10 +398,30 @@ inline float3 caustic_hash_lookup(device const uint4 *table, float3 pos, float3 
         for (int du = 0; du < 2; ++du) {
             float w = wv * (du == 0 ? (1.f - f.x) : f.x);
             int cu = i0.x + du, cv = i0.y + dv;
-            float3 v = caustic_hash_read(table, caustic_cell_coord(ax, cu, cv, k0), nb)
+            float2 d = float2(float(cu) + 0.5f, float(cv) + 0.5f) - quv0;
+            float qnc = qn - dot(slope, d);
+            int kc = int(floor(qnc));
+            int k1 = (qnc - float(kc)) < 0.5f ? kc - 1 : kc + 1;
+            float3 v = caustic_hash_read(table, caustic_cell_coord(ax, cu, cv, kc), nb)
                      + caustic_hash_read(table, caustic_cell_coord(ax, cu, cv, k1), nb);
+            if (threeSlice)
+                v += caustic_hash_read(table, caustic_cell_coord(ax, cu, cv, 2 * kc - k1), nb);
             sum += w * v;
         }
     }
+    return sum;
+}
+inline float3 caustic_hash_lookup(device const uint4 *table, float3 pos, float3 ng, float cell) {
+    float len2 = dot(ng, ng);
+    if (!(len2 > 0.f) || !(cell > 0.f)) return float3(0.f);
+    float3 n = ng * rsqrt(len2);
+    float3 a = abs(n);
+    float amax = max(a.x, max(a.y, a.z));
+    if (!(amax > 0.f)) return float3(0.f);
+    float3 w = caustic_axis_weights(a, amax);
+    float3 q = pos / cell;
+    float3 sum = float3(0.f);
+    for (uint ax = 0u; ax < 3u; ++ax)
+        if (w[ax] > 0.f) sum += w[ax] * caustic_hash_lookup_face(table, q, n, ax);
     return sum;
 }

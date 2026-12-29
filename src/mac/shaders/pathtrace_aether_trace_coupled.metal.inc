@@ -156,7 +156,7 @@ float3 ae_cold_column(World scene,device const Object *obj,device const MapBank 
             float dist=length(v);
             if (dist<=0) continue;
             float3 d=v/dist;
-            float tr=thermal_shadow(map,cam,p,d,dist,time,.5f)*exp(-ae_ex_tau(obj,au,p,d,dist,time));
+            float tr=thermal_shadow(map,cam,p,d,dist,time,.5f,nullptr,0u,false,au.ext.look1.w)*exp(-ae_ex_tau(obj,au,p,d,dist,time));
             if (tr<=0) continue;
             E*=visibility(scene,obj,bank,p,d,dist,time,0,0,false);
             L+=E*(tr*cryo_phase(dot(rd,d),g,cryo_tau(set,p,d,dist))/(dist*dist));
@@ -200,7 +200,10 @@ inline float3 ae_reference_nee(World scene,device const Object *obj,device const
             if (light.finish.w==8) {
                 E=point_flux(light,-d,d2,bank);
                 ignore=uint(light.cone.w);
-            } else E=emitted(light,x,-d,bank,0)*(abs(dot(d,light.z.xyz))*light.nx.w/d2);
+            } else {
+                E=emitted(light,x,-d,bank,0)*(abs(dot(d,light.z.xyz))*light.nx.w/d2);
+                ignore=lamp_ignore(light);
+            }
         }
         E*=light.lamp.x*ae_dual_hg(dot(rd,d),lobes);
         if (peak(E)>0) L+=E*ae_connection(scene,obj,bank,map,maj,cam,au,q,p,d,dist,time,ignore,rng);

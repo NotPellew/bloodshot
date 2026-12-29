@@ -33,7 +33,19 @@ struct Surface {
     float2 tissue, strand;
     MaskCoord mask;
     float coat;
+    float weft;      // signed weft anisotropy (pure weft when weftShare == 0, else mixture partner)
+    float coatWiden; // share of the coat's alpha^2 that comes from relief it has in common with the base
+    float3 swatch;   // the cloth's even colour over the colour of the yarn that was hit
+    float weftShare; // 1 - warp coverage in (0, 1) for deterministic two-lobe weave, else 0
+    float weftRough; // weft yarn roughness when weftShare > 0
 };
+// GGX slopes have variance alpha^2/2 per axis, so averaging away a slope
+// variance s2 leaves alpha^2 + 2*s2 (Olano and Baker, LEAN mapping).
+inline float widen_rough(float rough,float widen) { return sqrt(sqrt(min(1.f,sq(rough*rough)+widen))); }
+inline float normal_variance(float nlen,float strength,float aa) {
+    // The last term is the length lost to 16-bit rounding of a unit normal.
+    return 2.f*aa*sq(strength)*max(0.f,(1.f-nlen)/max(nlen,.05f)-3e-5f);
+}
 inline float surface_coat(Surface s, device const Object &o) { return has_mat_ext ? s.coat : o.finish.x; }
 // Keep the projection probe on exactly the same shutter geometry as the path.
 struct Facet {
@@ -106,9 +118,12 @@ float3 comb_axis(device const Vertex *mesh,uint index,uint count,float time) {
     return cross(a,b);
 }
 #endif
+// `yarn` is retained for caller compatibility; woven hits at intermediate filtered coverage
+// evaluate both crossing yarn lobes deterministically instead of flipping a coin per ray.
 Surface filtered_surface(device const Object &o, device const Vertex *mesh, device const uint *ix,
                          device const MapBank &bank, float2 bc, float3 view, float time, float pitch, Footprint foot,
-                         bool allowPom) {
+                         bool allowPom, float yarn=-1.f) {
+    (void)yarn;
     Facet hit=surface_facet(o,mesh,ix,bc,time);
     Vertex a=hit.a, b=hit.b, c=hit.c;
     float consumed=hit.consumed;
@@ -142,7 +157,10 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
         device const Vertex *paint=mesh+offset;
         Vertex u=paint[ix[0]], v=paint[ix[1]], w=paint[ix[2]];
         base*=float3(u.p)+(float3(v.p)-float3(u.p))*bc.x+(float3(w.p)-float3(u.p))*bc.y;
-        paintDelta=u.uv+(v.uv-u.uv)*bc.x+(w.uv-u.uv)*bc.y;
+        float2 du0=float2(u.uv.x,paint_metallic_delta(u.uv.y));
+        float2 dv0=float2(v.uv.x,paint_metallic_delta(v.uv.y));
+        float2 dw0=float2(w.uv.x,paint_metallic_delta(w.uv.y));
+        paintDelta=du0+(dv0-du0)*bc.x+(dw0-du0)*bc.y;
         if (has_procedural && (o.finish.y>0 || o.detail.w>0 || (has_mat_ext && (extBits & kExtWear)))) {
             float3 du=float3(v.n)-float3(u.n), dv=float3(w.n)-float3(u.n);
             source=float3(u.n)+du*bc.x+dv*bc.y;
@@ -172,7 +190,10 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
     MaskCoord mc={};
     bool inset=survey && o.lamp.y>0;
     bool hasAux=inst && (o.aux_maps.x>0 || o.aux_maps.y>0);
-    bool hasExt=has_mat_ext && extBits!=0u;
+    bool hasExt=has_mat_ext && ext && (extBits!=0u || ext->weave_warp!=0u);
+    float aa=has_mat_ext && ext ? ext->specular_aa : 0.f, weft=0.f, weftShare=0.f, weftRough=rough;
+    float coatWiden=0.f;
+    float3 swatch=1.f;
     bool useTri=has_mat_ext && ext && (ext->weather_flags & kWeatherTriplanar)!=0u;
     float triScale=useTri ? ext->triplanar_scale : 0.f;
     float3 triP=0.f;
@@ -206,12 +227,29 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             if (effCoat<=.3f) coatTex=tex;
             if (hasExt) mc.tex=tex;
         }
+        if (has_mat_ext && ext && ext->weave_warp!=0u) {
+            // Blend both crossing yarn lobes deterministically at intermediate filtered coverage
+            // (sampled with exact MIS in scatter/evaluate) to remove subpixel per-ray speckle while
+            // keeping pure warp/weft hits single-lobe. Runs first so maps and relief hit both.
+            float4 finish=unpack_unorm4x8_to_float(ext->weft_finish);
+            float cover=saturate(mask_sample1(bank,ext->weave_warp,mc));
+            if (cover<=1e-5f) {
+                base*=finish.rgb; rough=finish.a; weft=-max(ext->weft_anisotropy,1e-6f);
+            } else if (cover<1.f-1e-5f) {
+                base*=mix(finish.rgb,float3(1.f),cover);
+                weft=-max(ext->weft_anisotropy,1e-6f);
+                weftShare=1.f-cover;
+                weftRough=finish.a;
+            }
+            swatch=1.f;
+        }
         if (o.maps.x>0) base*=useTri ? triplanar_map(bank,o.maps.x,triP,n,triScale,pitch,true)
                                      : image_map(bank,o.maps.x,tex,true);
         if (o.maps.z>0) {
             float3 finishMap=useTri ? triplanar_map(bank,o.maps.z,triP,n,triScale,pitch,false)
                                     : image_map(bank,o.maps.z,tex,false);
             rough*=finishMap.r;
+            if (has_mat_ext && weftShare>0.f) weftRough*=finishMap.r;
             tissue=finishMap.gb;
         }
         if (hasExt && (extBits & kExtSubsurface)) {
@@ -222,6 +260,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             float2 orm=(useTri ? triplanar_map(bank,o.pbr.x,triP,n,triScale,pitch,false)
                                : image_map(bank,o.pbr.x,tex,false)).gb;
             rough*=orm.x;
+            if (has_mat_ext && weftShare>0.f) weftRough*=orm.x;
             metallic*=orm.y;
         }
         if (o.pbr.y>0) emission*=useTri ? triplanar_map(bank,o.pbr.y,triP,n,triScale,pitch,true)
@@ -249,6 +288,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
     }
     if (painted && (paintDelta.x!=0.f || paintDelta.y!=0.f)) {
         rough=saturate(rough+paintDelta.x);
+        if (has_mat_ext && weftShare>0.f) weftRough=saturate(weftRough+paintDelta.x);
         metallic=saturate(metallic+paintDelta.y);
     }
     if (has_thermal && o.closeX.w==4 && (o.span.y&kBsTwoPoses)) {
@@ -257,6 +297,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
         base*=mix(float3(1),float3(1.49f,.532f,.169f),dry);
         base=mix(base,float3(.012f,.007f,.004f),charred);
         rough=mix(rough,.945f,dry);
+        if (has_mat_ext && weftShare>0.f) weftRough=mix(weftRough,.945f,dry);
         // Just the thin bright edge of a crumbling leaf.
         emission+=float3(1.79f,.217f,.012f)*smoothstep(.47f,.62f,consumed)
                      *(1-smoothstep(.63f,.967f,consumed));
@@ -337,11 +378,21 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
         }
         // Toksvig variance-to-roughness from mipmapped (non-renormalized) tangent normals.
         // RG16 slope maps swizzle Z=1 (length >= 1), so they stay untouched.
-        if (nlen > .05f && nlen < .999f) {
+        if (aa > 0.f) {
+            if (useTri) nlen /= triplanar_kept(n);
+            float widen = normal_variance(nlen,effNormStr,aa);
+            rough = widen_rough(rough,widen);
+            if (has_mat_ext && weftShare>0.f) weftRough = widen_rough(weftRough,widen);
+            if (!(o.scatter.w > 0)) {
+                coatRough = widen_rough(coatRough,widen);
+                coatWiden = sq(sq(coatRough))-sq(sq(baseCoatRough));
+            }
+        } else if (nlen > .05f && nlen < .999f) {
             float s2 = (1.f - nlen) / nlen;
             float k = min(effNormStr, 1.5f);
             float var = s2*k*k;
             rough = sqrt(saturate(rough*rough + var));
+            if (has_mat_ext && weftShare>0.f) weftRough = sqrt(saturate(weftRough*weftRough + var));
             if (!(o.scatter.w > 0)) coatRough = sqrt(saturate(coatRough*coatRough + var));
         }
     }
@@ -359,7 +410,8 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             cn.y*=flipY;
             cd = (f.t*cn.x+f.b*cn.y)*(smoothNormal*coatStr)/max(.1f,cn.z);
         }
-        if (cnlen > .05f && cnlen < .999f) {
+        if (aa > 0.f) coatRough = widen_rough(coatRough,normal_variance(useTri ? cnlen/triplanar_kept(n) : cnlen,coatStr,aa));
+        else if (cnlen > .05f && cnlen < .999f) {
             float cs2 = (1.f - cnlen) / cnlen;
             float ck = min(coatStr, 1.5f);
             coatRough = sqrt(saturate(coatRough*coatRough + cs2*ck*ck));
@@ -382,3 +434,4 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             delta=mix(delta,smoothNormal*(f.t*slope.x+f.b*slope.y),blend);
         }
     }
+    float weaveRoughPre=rough;

@@ -1,7 +1,7 @@
 // A finite cache of unfiltered, independently reproducible path integrals.
 // All access is under the canvas lock. A slot becomes valid only after its
 // command buffer completes. Neither validity nor lookup relies on addresses.
-#import "pathtrace_internal.h"
+#import "pathtrace_history_internal.h"
 #include "temporal_packet.h"
 
 #pragma GCC visibility push(hidden)
@@ -21,13 +21,18 @@ static HistoryRing rings[MaxRings], *active=rings;
 static uint64_t serial;
 static id<MTLComputePipelineState> project, accumulate;
 
-void bs_history_forget(void) {
+void bs_history_forget_causal(void) {
     for (NSUInteger i=0;i<MaxRings;++i) {
         for (NSUInteger j=0;j<Slots;++j)
             rings[i].keys[j]=nil;
         rings[i].used=0;
     }
     active=rings;
+}
+
+void bs_history_forget(void) {
+    bs_merge_forget();
+    bs_history_forget_causal();
 }
 
 static bool matches(const HistoryRing *ring, const float *p, NSUInteger n) {
@@ -43,7 +48,7 @@ void bs_history_accept(const float *p, NSUInteger n) {
     active->keys[(NSUInteger)p[BS_CAM_SAMPLE_TICK]%Slots]=[NSData dataWithBytes:p length:n*sizeof(float)];
 }
 
-static id<MTLTexture> texture(MTLPixelFormat format, NSUInteger w, NSUInteger h, NSUInteger count) {
+id<MTLTexture> bs_history_texture(MTLPixelFormat format, NSUInteger w, NSUInteger h, NSUInteger count) {
     MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
     d.textureType=count>1 ? MTLTextureType2DArray : MTLTextureType2D;
     d.arrayLength=count;
@@ -62,14 +67,14 @@ static bool allocate_ring(HistoryRing *r, NSUInteger w, NSUInteger h, NSUInteger
     t.poses=[bs_metal_device() newBufferWithLength:count*Slots*sizeof(BsPose)
                                            options:MTLResourceStorageModeShared];
     NSUInteger gw=(w+2)/3, gh=(h+2)/3;
-    t.references=texture(MTLPixelFormatR32Float,gw,gh,Slots);
-    t.replays=texture(MTLPixelFormatR32Float,gw,gh,Slots);
-    t.endpoints=texture(MTLPixelFormatRGBA32Float,w,h,Slots);
-    t.signatures=texture(MTLPixelFormatRG32Uint,w,h,Slots);
-    t.rawDiffuse=texture(MTLPixelFormatRGBA16Float,w,h,Slots);
-    t.rawSpecular=texture(MTLPixelFormatRGBA16Float,w,h,Slots);
-    t.surfaces=texture(MTLPixelFormatRGBA16Float,w,h,Slots);
-    t.labels=texture(MTLPixelFormatRG32Uint,w,h,Slots);
+    t.references=bs_history_texture(MTLPixelFormatR32Float,gw,gh,Slots);
+    t.replays=bs_history_texture(MTLPixelFormatR32Float,gw,gh,Slots);
+    t.endpoints=bs_history_texture(MTLPixelFormatRGBA32Float,w,h,Slots);
+    t.signatures=bs_history_texture(MTLPixelFormatRG32Uint,w,h,Slots);
+    t.rawDiffuse=bs_history_texture(MTLPixelFormatRGBA16Float,w,h,Slots);
+    t.rawSpecular=bs_history_texture(MTLPixelFormatRGBA16Float,w,h,Slots);
+    t.surfaces=bs_history_texture(MTLPixelFormatRGBA16Float,w,h,Slots);
+    t.labels=bs_history_texture(MTLPixelFormatRG32Uint,w,h,Slots);
     if (!t.cameras || !t.poses || !t.references || !t.replays || !t.endpoints ||
         !t.signatures || !t.rawDiffuse || !t.rawSpecular || !t.surfaces || !t.labels)
         return false;
@@ -148,29 +153,44 @@ static bool clip_history(BsTrace *frame, char *err, size_t cap) {
     return true;
 }
 
+bool bs_history_prepare_guides(BsFeatures *f, uint32_t w, uint32_t h, char *err, size_t cap) {
+    if (f->localPoint.width!=w || f->localPoint.height!=h ||
+        !f->reference || !f->replay || !f->endpoint || !f->signature) {
+        f->localPoint=bs_history_texture(MTLPixelFormatRGBA32Float,w,h,1);
+        f->reference=bs_history_texture(MTLPixelFormatR32Float,(w+2)/3,(h+2)/3,1);
+        f->replay=bs_history_texture(MTLPixelFormatR32Float,(w+2)/3,(h+2)/3,1);
+        f->endpoint=bs_history_texture(MTLPixelFormatRGBA32Float,w,h,1);
+        f->signature=bs_history_texture(MTLPixelFormatRG32Uint,w,h,1);
+    }
+    if (!f->localPoint || !f->reference ||
+        !f->replay || !f->endpoint || !f->signature) {
+        bs_err_set(err,cap,"Scene3D temporal allocation failed");
+        return false;
+    }
+    return true;
+}
+
 bool bs_history_setup(BsFeatures *f, uint32_t w, uint32_t h, BsTrace *frame,
                       char *err, size_t cap) {
-    if (f->idPair.width!=w || f->idPair.height!=h)
-        f->idPair=texture(MTLPixelFormatRG32Uint,w,h,1);
-    if (f->hitDistance.width!=w || f->hitDistance.height!=h)
-        f->hitDistance=texture(MTLPixelFormatR32Float,w,h,1);
+    if (f->idPair.width!=w || f->idPair.height!=h) {
+        f->idPair=nil;
+        f->idPair=bs_history_texture(MTLPixelFormatRG32Uint,w,h,1);
+    }
+    if (f->hitDistance.width!=w || f->hitDistance.height!=h) {
+        f->hitDistance=nil;
+        f->hitDistance=bs_history_texture(MTLPixelFormatR32Float,w,h,1);
+    }
     if (!f->hitDistance || !f->idPair) { bs_err_set(err,cap,"Scene3D identity allocation failed"); return false; }
     if (frame->camera[BS_CAM_HISTORY_COUNT]<=0) return true;
     if (!clip_history(frame,err,cap)) return false;
-    if (f->diffuse.width!=w || f->diffuse.height!=h || !f->localPoint || !f->velocity ||
-        !f->specular || !f->reference || !f->replay || !f->endpoint || !f->signature || !f->glossyVelocity) {
-        f->localPoint=texture(MTLPixelFormatRGBA32Float,w,h,1);
-        f->velocity=texture(MTLPixelFormatRGBA32Float,w,h,1);
-        f->diffuse=texture(MTLPixelFormatRGBA16Float,w,h,1);
-        f->specular=texture(MTLPixelFormatRGBA16Float,w,h,1);
-        f->glossyVelocity=texture(MTLPixelFormatRGBA32Float,w,h,1);
-        f->reference=texture(MTLPixelFormatR32Float,(w+2)/3,(h+2)/3,1);
-        f->replay=texture(MTLPixelFormatR32Float,(w+2)/3,(h+2)/3,1);
-        f->endpoint=texture(MTLPixelFormatRGBA32Float,w,h,1);
-        f->signature=texture(MTLPixelFormatRG32Uint,w,h,1);
+    if (!bs_history_prepare_guides(f,w,h,err,cap)) return false;
+    if (f->diffuse.width!=w || f->diffuse.height!=h || !f->velocity || !f->specular || !f->glossyVelocity) {
+        f->velocity=bs_history_texture(MTLPixelFormatRGBA32Float,w,h,1);
+        f->diffuse=bs_history_texture(MTLPixelFormatRGBA16Float,w,h,1);
+        f->specular=bs_history_texture(MTLPixelFormatRGBA16Float,w,h,1);
+        f->glossyVelocity=bs_history_texture(MTLPixelFormatRGBA32Float,w,h,1);
     }
-    if (!f->localPoint || !f->velocity || !f->diffuse || !f->specular || !f->reference ||
-        !f->replay || !f->endpoint || !f->signature || !f->glossyVelocity || !choose_ring(frame,w,h)) {
+    if (!f->velocity || !f->diffuse || !f->specular || !f->glossyVelocity || !choose_ring(frame,w,h)) {
         bs_err_set(err,cap,"Scene3D temporal allocation failed");
         return false;
     }
@@ -180,19 +200,19 @@ bool bs_history_setup(BsFeatures *f, uint32_t w, uint32_t h, BsTrace *frame,
     return accumulate!=nil;
 }
 
-static void store_poses(const BsTrace *frame, NSUInteger slot) {
+void bs_history_store_poses(const BsTrace *frame, NSUInteger slot, id<MTLBuffer> poses, id<MTLBuffer> cameras) {
     const BsObject *objects=frame->objects.contents;
-    BsPose *out=(BsPose *)active->poses.contents+slot*frame->count;
+    BsPose *out=(BsPose *)poses.contents+slot*frame->count;
     for (NSUInteger j=0;j<frame->count;++j) {
         const BsObject *o=objects+j;
         // Each mid-exposure affine transform acts on the same object-local
         // point. Interleaving camera-flagged lamps never renumbers draw IDs.
         out[o->label.x]=bs_midpose(o);
     }
-    memcpy((float *)active->cameras.contents+slot*BsCameraFloats,frame->camera,sizeof(frame->camera));
+    memcpy((float *)cameras.contents+slot*BsCameraFloats,frame->camera,sizeof(frame->camera));
 }
 
-static void archive(id<MTLBlitCommandEncoder> enc, id<MTLTexture> src, id<MTLTexture> dst, NSUInteger slot) {
+void bs_history_archive(id<MTLBlitCommandEncoder> enc, id<MTLTexture> src, id<MTLTexture> dst, NSUInteger slot) {
     [enc copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
               sourceSize:MTLSizeMake(src.width,src.height,1) toTexture:dst destinationSlice:slot
         destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
@@ -203,17 +223,17 @@ bool bs_history_resolve(id<MTLCommandBuffer> cb, const BsTrace *frame, BsFeature
                         bool warm, char *err, size_t cap) {
     uint32_t slot=(uint32_t)frame->camera[BS_CAM_SAMPLE_TICK]%Slots;
     active->keys[slot]=nil;
-    store_poses(frame,slot);
+    bs_history_store_poses(frame,slot,active->poses,active->cameras);
     id<MTLBlitCommandEncoder> blit=bs_metal_blit(cb,"Scene3D raw history",err,cap);
     if (!blit) return false;
-    archive(blit,diffuse,active->rawDiffuse,slot);
-    archive(blit,specular,active->rawSpecular,slot);
-    archive(blit,guide,active->surfaces,slot);
-    archive(blit,f->idPair,active->labels,slot);
-    archive(blit,f->endpoint,active->endpoints,slot);
-    archive(blit,f->signature,active->signatures,slot);
-    archive(blit,f->reference,active->references,slot);
-    archive(blit,f->replay,active->replays,slot);
+    bs_history_archive(blit,diffuse,active->rawDiffuse,slot);
+    bs_history_archive(blit,specular,active->rawSpecular,slot);
+    bs_history_archive(blit,guide,active->surfaces,slot);
+    bs_history_archive(blit,f->idPair,active->labels,slot);
+    bs_history_archive(blit,f->endpoint,active->endpoints,slot);
+    bs_history_archive(blit,f->signature,active->signatures,slot);
+    bs_history_archive(blit,f->reference,active->references,slot);
+    bs_history_archive(blit,f->replay,active->replays,slot);
     [blit endEncoding];
     if (warm) return true;
     simd_uint2 info={slot,(uint32_t)frame->count};

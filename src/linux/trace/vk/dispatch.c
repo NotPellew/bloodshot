@@ -7,6 +7,14 @@
 #include <pthread.h>
 #endif
 
+static bool mat_ext_active(const BsMatExt *ext,bool visible) {
+  return ext && (ext->present_bits || ext->matte_group || ext->weather_flags ||
+                 (visible && ext->medium_id) ||
+                 ext->triplanar_scale!=0.f || ext->dielectric_priority ||
+                 ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
+                 ext->specular_aa!=0.f || ext->sheer || ext->fiber_tt || ext->fiber_tint);
+}
+
 // Reject before looking up a device or touching the exposure. Every extra
 // shader path must opt in here, including new negative draw tags.
 static const char *vk_supports(const Exposure *e,unsigned *bits) {
@@ -14,6 +22,18 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   const float *c=w->c;
   if (e->width>65535*8) return "Vulkan dispatch width exceeded";
   if (e->budget || c[BS_CAM_HISTORY_COUNT]) return "Vulkan does not support temporal history";
+  if (w->spheres) return "Vulkan does not support SphereCloud3D";
+  if (w->mediums) return "Vulkan does not support Medium3D";
+  if (w->holdout) return "Vulkan does not support holdout";
+  if (w->reveal) return "Vulkan does not support PassReveal3D";
+  if (w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
+      w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f)
+    return "Vulkan does not support extended Fog or Air3D fields";
+  if (w->dome && c[BS_CAM_HDRI_SOURCE]>0.f &&
+      c[BS_CAM_HDRI_SOURCE]!=floorf(c[BS_CAM_HDRI_SOURCE]))
+    return "Vulkan does not support Environment3D.linear_filter";
+  if (e->groups) return "Vulkan does not support light-group AOVs";
+  if (e->matte) return "Vulkan does not support matte AOV";
   if (w->bank->grooms) return "Vulkan does not support grooms";
   if (w->bank->deform || c[BS_CAM_CLOSE_TAN_HALF_FOV]) return "Vulkan does not support motion blur";
   if (c[BS_CAM_DI_CANDIDATES]) return "Vulkan does not support reservoir reuse";
@@ -32,6 +52,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
     const Material *m=&o->m;
+    if (mat_ext_active(o->ext,o->mask!=0u)) return "Vulkan does not support MatExt";
     if (o->moves || o->canopy) return "Vulkan does not support moving instances";
     switch ((int)m->finish.w) {
       case BS_DRAW_FOG: case BS_DRAW_CONTACT_SHADOWS: continue;
@@ -52,11 +73,16 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
       return "Vulkan does not support procedural surface detail or print";
     if (m->finish.w && (m->aux_maps.x || m->aux_maps.y)) return "Vulkan requires auxiliary maps on ordinary instances";
     if (m->aux_maps.z && m->aux_maps.w) return "Vulkan does not support parallax occlusion";
-    if (m->medium.w>1 && (peak(m->scatter.xyz)>0 || (fabsf(m->pbr.w)==1 && m->optic.w>0)))
+    bool alpha=pt_alpha_binding(m)!=0.f;
+    if (alpha && m->finish.w) return "Vulkan requires alpha maps on ordinary instances";
+    if (m->medium.w>1 && (peak(m->scatter.xyz)>0 || (!alpha && m->optic.w>0)))
       return "Vulkan does not support glass volume scattering";
     if (m->medium.w>1 && m->lamp.y>0) return "Vulkan does not support rough transmission";
-    if (w->bank->meshes[o->mesh].span.count&PaintBit) key|=Painted|GlossOn;
-    if (fabsf(m->pbr.w)>1) key|=MapsOn|AlphaOn;
+    if (w->bank->meshes[o->mesh].span.count&PaintBit) {
+      if (alpha) return "Vulkan does not support painted alpha cutouts";
+      key|=Painted|GlossOn;
+    }
+    if (alpha) key|=MapsOn|AlphaOn;
     if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
         m->scatter.w || m->aux_maps.x || m->aux_maps.y) key|=MapsOn;
     if (m->finish.x) key|=CoatOn;
