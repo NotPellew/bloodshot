@@ -320,6 +320,23 @@ priv fn linux_aov_check_guides(dir: str, tick: u64, passes: u32, label: str)
     }
 }
 
+priv fn linux_aov_float_at(bytes: [u8], i: u64) -> f32 {
+    let bits = 0u32
+    for s in 0..4u64 { bits |= bytes[4 * i + s].to_u32() << (8 * s).to_u32() }
+    std.f32.from_bits(bits)
+}
+
+priv fn linux_aov_check_close(a: [u8], b: [u8]) fails { Error } {
+    if a.len() != b.len() || a.len() == 0 { fail err(ErrorKind.Host, "vulkan: p2 beauty size mismatch") }
+    for i in 0..a.len() / 4 {
+        let x = linux_aov_float_at(a, i)
+        let y = linux_aov_float_at(b, i)
+        if !(std.f32.abs(x - y) <= 0.001 * (std.f32.abs(y) + 0.01)) {
+            fail err(ErrorKind.Host, "vulkan: device filter gives $x at float $i, filter.c $y")
+        }
+    }
+}
+
 priv fn linux_aov_check_backend(mode: str)
     needs { Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { Error, std.sys.IoError } {
@@ -340,7 +357,10 @@ priv fn linux_aov_check_backend(mode: str)
     let p2 = std.sys.Fs.read("${base}/p2.bin")?
     if !std.bytes.eq(ref0.view_of(), p0a.view_of()) { fail err(ErrorKind.Host, "$mode: p0a beauty mismatch") }
     if !std.bytes.eq(ref0.view_of(), p0b.view_of()) { fail err(ErrorKind.Host, "$mode: p0b beauty mismatch") }
-    if !std.bytes.eq(ref2.view_of(), p2.view_of()) { fail err(ErrorKind.Host, "$mode: p2 beauty mismatch") }
+    if mode == "vulkan" {
+        // Without plates to write, Vulkan filters on the device. With them, filter.c does.
+        linux_aov_check_close(ref2.view_of(), p2.view_of())?
+    } else if !std.bytes.eq(ref2.view_of(), p2.view_of()) { fail err(ErrorKind.Host, "$mode: p2 beauty mismatch") }
 
     linux_aov_check_guides(out_dir, LINUX_AOV_TICK, 0u32, "${mode}/p0")?
     linux_aov_check_guides(out_dir, LINUX_AOV_TICK + 1u64, 2u32, "${mode}/p2")?
@@ -447,5 +467,18 @@ test "bloodshot.gpu: Linux BLOODSHOT_AOV_DIR exports guide EXRs on wgpu" {
             return
         }
         linux_aov_check_backend("wgpu")?
+    }
+}
+
+test "bloodshot.gpu: Linux Vulkan filters on the device like filter.c and still exports guide EXRs" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let role = std.sys.Env.var("BLOODSHOT_LINUX_AOV_ROLE") ?? ""
+        if role.len() > 0 {
+            if !linux_aov_run_child(role)? { fail err(ErrorKind.Host, "child $role returned false") }
+            return
+        }
+        if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        linux_aov_check_backend("vulkan")?
     }
 }

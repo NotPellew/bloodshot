@@ -147,7 +147,9 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count) {
   BS_CHECK(bs_vk_buffer(v,&v->aux,(e->backdrop ? count : 1)*sizeof(V4),BS_STORAGE,true));
   if (e->backdrop) memcpy(v->aux.host,e->backdrop,count*sizeof(V4));
   BS_CHECK(bs_vk_buffer(v,&v->pixels,count*planes(e)*sizeof(Pixel),BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,false));
-  BS_CHECK(bs_vk_buffer(v,&v->read,count*planes(e)*sizeof(Pixel),VK_BUFFER_USAGE_TRANSFER_DST_BIT,true));
+  size_t result=e->light_only ? count*sizeof(V4) : count*planes(e)*sizeof(Pixel);
+  BS_CHECK(bs_vk_buffer(v,&v->read,result,VK_BUFFER_USAGE_TRANSFER_DST_BIT,true));
+  if (e->light_only) BS_CHECK(bs_vk_filter_begin(v,count));
   bs_vk_bind(v);
   return NULL;
 }
@@ -189,7 +191,7 @@ static const char *expose(Vulkan *v,Exposure *e,uint64_t owner,unsigned bits) {
       v->fn.CmdBindDescriptorSets(v->cmd,VK_PIPELINE_BIND_POINT_COMPUTE,v->layout,0,1,&v->set,0,NULL);
       v->fn.CmdPushConstants(v->cmd,v->layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof t,&t);
       v->fn.CmdDispatch(v->cmd,(e->width+7)/8,(h+7)/8,1);
-      if (y+h==e->height && t.end==samples) {
+      if (y+h==e->height && t.end==samples && !e->light_only) {
         bs_vk_barrier(v,BS_COMPUTE,VK_ACCESS_SHADER_WRITE_BIT,BS_TRANSFER,VK_ACCESS_TRANSFER_READ_BIT);
         VkBufferCopy copy={0,0,n*planes(e)*sizeof(Pixel)};
         v->fn.CmdCopyBuffer(v->cmd,v->pixels.handle,v->read.handle,1,&copy);
@@ -199,7 +201,18 @@ static const char *expose(Vulkan *v,Exposure *e,uint64_t owner,unsigned bits) {
       submitted++;
     }
   }
+  if (e->light_only) BS_CHECK(bs_vk_filter(v,e));
   BS_VK(v->fn.WaitForFences(v->device,1,&v->fences[(v->submitted-1)%Ring],1,UINT64_MAX));
+  if (getenv("BLOODSHOT_GPU_INFO"))
+    fprintf(stderr,"trace: vulkan %ux%u, %u spp, %u dispatches, %u BLAS built, variant=%u, filter=%s\n",
+            e->width,e->height,samples,submitted,built,bits,
+            e->light_only ? "vulkan" : c[BS_CAM_DENOISE_PASSES] ? "cpu" : "off");
+  if (e->light_only) {
+    if (*(const uint32_t *)v->denoiser.status.host) return "Vulkan produced an invalid path sample";
+    memcpy(e->output,v->read.host,n*sizeof(V4));
+    e->filtered=true;
+    return NULL;
+  }
   // The denoiser filters diffuse and glossy light apart. Plane two is glossy.
   const Pixel *pixels=v->read.host,*gloss=planes(e)>1 ? pixels+n : NULL;
   for (size_t i=0;i<n;i++) {
@@ -214,9 +227,6 @@ static const char *expose(Vulkan *v,Exposure *e,uint64_t owner,unsigned bits) {
       .z=r->normal_z.w,.rough=r->tint_rough.w,.id=r->id,.second=r->second};
   }
   e->has_glossy=gloss && e->glossy;
-  if (getenv("BLOODSHOT_GPU_INFO"))
-    fprintf(stderr,"trace: vulkan %ux%u, %u spp, %u dispatches, %u BLAS built, variant=%u\n",
-            e->width,e->height,samples,submitted,built,bits);
   return NULL;
 }
 

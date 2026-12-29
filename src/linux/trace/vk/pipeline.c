@@ -106,7 +106,7 @@ const char *bs_vk_pipeline(Vulkan *v,unsigned bits,VkPipeline *p) {
 #endif
   if (slot->handle) v->fn.DestroyPipeline(v->device,slot->handle,NULL);
   *slot=(Pipeline){bits,++v->tick,*p};
-  bs_vk_save(v,bs_vk_hash(code,sizeof code));
+  bs_vk_save(v);
   return NULL;
 }
 

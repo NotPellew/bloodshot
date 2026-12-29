@@ -1,0 +1,203 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "camera.glsl"
+// Edge-aware à trous, on the device that traced the frame. Mirrors ../../filter.c
+// for a spatial exposure with a still camera, the only kind vk_supports accepts.
+// Compare the two after any change: BLOODSHOT_AOV_DIR keeps the filter on the CPU.
+layout(constant_id=0) const bool packing=false;
+struct Guide {
+    vec4 normalZ,tintRough;
+    uint id;
+    float second;
+    uvec2 pad;
+};
+layout(std430,binding=1) readonly buffer Traced { Pixel pixels[]; };
+layout(std430,binding=2) buffer Guides { Guide guides[]; };
+// Plane one is diffuse, plane two glossy light. Variance is in w.
+layout(std430,binding=3) readonly buffer From { vec4 from[]; };
+layout(std430,binding=4) buffer To { vec4 to[]; };
+layout(std430,binding=5) buffer Status { uint invalid; };
+layout(push_constant) uniform Pass { uint origin,rows,index,last; } pass;
+
+const uint mixedId=none-1u;
+const uint wide=8u;
+const float uncapped=1.e30;
+const float kernel[5]=float[5](1.,4.,6.,4.,1.);
+int width,height;
+uint plane;
+
+// Test the bits: a compiler may assume that isnan() is never true.
+bool finite(float x) { return (floatBitsToUint(x)&0x7f800000u)!=0x7f800000u; }
+bool finite(vec3 v) { return finite(v.x) && finite(v.y) && finite(v.z); }
+bool finite(vec4 v) { return finite(v.xyz) && finite(v.w); }
+float power(vec3 v) { return dot(v,v); }
+
+struct Lobe {
+    vec3 sum;
+    float mass,variance,self;
+};
+void add(inout Lobe l,vec4 tap,vec3 value,float k,bool own) {
+    if (!(k>0.)) return;
+    if (own) l.self=k;
+    l.sum+=value*k;
+    l.mass+=k;
+    l.variance+=tap.w*k*k;
+}
+// Trust a bright centre only to the extent supported by the samples.
+float protect(vec4 center,bool edge,float rough) {
+    float budget=cam.limits.z>0. && cam.limits.z<cam.quality.x ? cam.limits.z : cam.quality.x;
+    float p=power(center.xyz)/3.,cv2=(center.w+sq(.28))/(p+1.e-5);
+    float signal=saturate(1.-2.*cv2);
+    float keep=edge ? sq(saturate(1.-6.*cv2)) : rough<0. ?
+        max(.56*saturate(4.*p),.8*signal) : .375*sq(signal);
+    return keep*saturate((budget-1.)/3.);
+}
+vec4 finish(vec4 center,Lobe l,vec3 tint,bool edge,float coverage,float rough) {
+    if (!(l.mass>0.) || !finite(l.sum) || !finite(l.variance)) return center;
+    vec3 result=l.sum*tint/l.mass;
+    float variance=l.variance/sq(l.mass);
+    float keep=(edge ? coverage : 1.)*(1.-protect(center,edge,rough));
+    if (keep<1.) {
+        result=mix(center.xyz,result,keep);
+        // The estimate already includes a share of the centre.
+        float raw=1.-keep;
+        variance=sq(keep)*variance+raw*(raw+2.*keep*l.self/l.mass)*center.w;
+    }
+    vec4 v=vec4(result,variance);
+    return finite(v) ? v : center;
+}
+vec4 exposed(int x,int y) {
+    uint i=uint(y*width+x);
+    return from[i]+from[i+plane];
+}
+
+// A silhouette has no single depth or normal. Compare rings of exposed light.
+vec4 window[49];
+float ringMatch(int ox,int oy) {
+    float delta=0.,light=0.;
+    for (int y=-1;y<=1;y++) for (int x=-1;x<=1;x++) {
+        if (x==0 && y==0) continue;
+        vec4 p=window[(y+3)*7+x+3],q=window[(y+oy+3)*7+x+ox+3];
+        delta+=max(0.,power(p.xyz-q.xyz)-3.*(p.w+q.w));
+        light+=power(p.xyz)+power(q.xyz);
+    }
+    return 1./(1.+sq(delta/(24.*sq(.14)+.14*light)));
+}
+vec4 smoothEdge(ivec2 p,float rough,float coverage) {
+    vec4 center=exposed(p.x,p.y);
+    // Retain the range stop for a partial footprint at the image boundary.
+    bool ring=p.x>=3 && p.x+3<width && p.y>=3 && p.y+3<height;
+    if (ring) for (int j=0;j<49;j++) window[j]=exposed(p.x+j%7-3,p.y+j/7-3);
+    float clum=luma(center.xyz),cw=max(0.,center.w),v0=sq(.16+.18*clum);
+    Lobe l=Lobe(vec3(0),0.,0.,0.);
+    for (int j=-2;j<=2;j++) for (int i=-2;i<=2;i++) {
+        ivec2 q=p+ivec2(i,j);
+        if (q.x<0 || q.y<0 || q.x>=width || q.y>=height) continue;
+        vec4 tap=ring ? window[(j+3)*7+i+3] : exposed(q.x,q.y);
+        if (!finite(tap)) continue;
+        float k=kernel[i+2]*kernel[j+2];
+        bool own=i==0 && j==0;
+        float d2=power(tap.xyz-center.xyz);
+        if (ring) {
+            // Keep a broad veto beyond ~3 sigma, or a thin emitter bleeds
+            // into a dark point with similar surroundings.
+            if (!own) {
+                float excess=max(0.,d2/(3.*(v0+9.*max(0.,center.w+tap.w)))-1.);
+                k*=ringMatch(i,j)/(1.+sq(excess));
+            }
+        } else {
+            float reach=.012+.08*max(0.,.5*(clum+luma(tap.xyz)))+2.35*sqrt(max(0.,tap.w)+cw)+.18;
+            k*=1./(1.+d2/(3.*sq(reach)));
+        }
+        add(l,tap,tap.xyz,k,own);
+    }
+    return finish(center,l,vec3(1),true,coverage,rough);
+}
+
+float rangeStop(vec4 tap,vec3 delta,float scale,float clum,float cw,float cap) {
+    float reach=.012+.08*max(0.,.5*(clum+luma(tap.xyz)))+2.35*sqrt(max(0.,tap.w)+cw);
+    // A hot, noisy neighbour must not open its own gate into the dark.
+    return 1./(1.+power(delta)*sq(scale)/(3.*sq(min(reach,cap))));
+}
+void smoothInside(ivec2 p,uint at,Guide g) {
+    int stride=1<<pass.index;
+    float rough=g.tintRough.w;
+    vec4 center=from[at],gcenter=from[at+plane];
+    vec3 gt=max(g.tintRough.xyz,vec3(1.e-4)),ref=center.xyz/gt;
+    float scale=max(.01,luma(g.tintRough.xyz));
+    float clum=luma(center.xyz),cw=max(0.,center.w),gclum=luma(gcenter.xyz),gcw=max(0.,gcenter.w);
+    float cap=rough<0. ? .08+2.*gclum+sqrt(gcw) : uncapped;
+    float phiN=sq(cam.tuning.x),phiZ=cam.tuning.y*float(stride);
+    bool lobe=(cam.mode&wide)==0u && rough>=0. && rough<.5;
+    float d2Unit=sq(float(stride)*2.*cam.eye.w*g.normalZ.w/float(height)),r4=sq(sq(rough));
+    Lobe diffuse=Lobe(vec3(0),0.,0.,0.),gloss=diffuse;
+    for (int j=-2;j<=2;j++) for (int i=-2;i<=2;i++) {
+        ivec2 a=p+stride*ivec2(i,j);
+        if (a.x<0 || a.y<0 || a.x>=width || a.y>=height) continue;
+        uint q=uint(a.y*width+a.x);
+        if (guides[q].id!=g.id) continue;
+        Guide h=guides[q];
+        float k=kernel[i+2]*kernel[j+2],mirror=1.;
+        if (lobe) {
+            // Gate symmetrically when one side's principal reflected ray missed,
+            // so a dark gap cannot pull in a bright reflected edge.
+            float sec=g.second>0. ? (h.second>0. ? min(g.second,h.second) : g.second) : h.second;
+            if (sec>0.) {
+                float d2=float(i*i+j*j)*d2Unit,c2=sq(sec)*r4;
+                mirror=d2>19.*c2 ? 0. : 1./sq(1.+d2/max(1.e-12,c2));
+            }
+        }
+        float dz=abs(g.normalZ.w-h.normalZ.w)/max(.0001,phiZ*min(g.normalZ.w,h.normalZ.w));
+        k*=exp2(-power(g.normalZ.xyz-h.normalZ.xyz)/phiN-dz-5.*power(g.tintRough.xyz-h.tintRough.xyz)
+                -3.*abs(rough-h.tintRough.w));
+        bool own=q==at;
+        vec4 tap=from[q];
+        if (finite(tap)) {
+            vec3 value=tap.xyz/max(h.tintRough.xyz,vec3(1.e-4));
+            add(diffuse,tap,value,k*rangeStop(tap,value-ref,scale,clum,cw,uncapped),own);
+        }
+        if (mirror>0.) {
+            tap=from[q+plane];
+            if (finite(tap)) add(gloss,tap,tap.xyz,k*mirror*rangeStop(tap,tap.xyz-gcenter.xyz,1.,gclum,gcw,cap),own);
+        }
+    }
+    vec4 d=finish(center,diffuse,gt,false,0.,rough),s=finish(gcenter,gloss,vec3(1),false,0.,rough);
+    if (pass.last!=0u) to[at]=d+s;
+    else { to[at]=d; to[at+plane]=s; }
+}
+
+// One pixel's samples and guides sit 96 bytes apart. Gather the parts the
+// taps read, and refuse a broken sample before it can spread.
+void gather(uint at) {
+    Pixel d=pixels[at];
+    vec4 gloss=pixels[at+plane].total;
+    if (d.samples==0u || d.samples>cam.count || !finite(d.total) || !finite(gloss)) atomicOr(invalid,1u);
+    guides[at]=Guide(d.normalZ,d.tintRough,d.id,d.second,uvec2(0));
+    to[at]=d.total;
+    to[at+plane]=gloss;
+}
+
+layout(local_size_x=8,local_size_y=8) in;
+void main() {
+    uvec2 p=gl_GlobalInvocationID.xy;
+    if (p.x>=cam.size.x || p.y>=pass.rows) return;
+    p.y+=pass.origin;
+    width=int(cam.size.x); height=int(cam.size.y);
+    plane=cam.size.x*cam.size.y;
+    uint at=p.y*cam.size.x+p.x;
+    if (packing) { gather(at); return; }
+
+    Guide g=guides[at];
+    float coverage=pass.last!=0u ? saturate(cam.history.z) : 0.;
+    bool edge=g.id==mixedId;
+    if (!edge && coverage>0. && g.id!=none && cam.eye.w>0. && (cam.mode&wide)==0u) {
+        float pupil=cam.sky.w*float(height)/(2.*cam.eye.w);
+        float blur=smoothstep(.45,2.4,pupil*abs(1./max(.0001,g.normalZ.w)-1./cam.aim.w));
+        if (blur>0.) { edge=true; coverage*=blur; }
+    }
+    if (edge ? coverage==0. : g.tintRough.w<0. && pass.index>=2u && coverage==0.) {
+        if (pass.last!=0u) to[at]=from[at]+from[at+plane];
+        else { to[at]=from[at]; to[at+plane]=from[at+plane]; }
+    } else if (edge) to[at]=smoothEdge(ivec2(p),g.tintRough.w,coverage);
+    else smoothInside(ivec2(p),at,g);
+}

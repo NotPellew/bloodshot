@@ -667,11 +667,12 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   s->stellar=world.stellar && !c[BS_CAM_DENOISE_PASSES];
   e.lens=pt_lens(c,0);
   plate_resolve_roi(&e,&world,c);
+  e.light_only=filter_here && !s->reveal.mode && !(aov.mask&(PtAovDefault|PtAovGuides));
   error=c[BS_CAM_HISTORY_COUNT] ? pt_temporal(s,&e,tmp) : pt_raw(s,&e);
   if (error) goto done;
   uint32_t tick=(uint32_t)c[BS_CAM_SAMPLE_TICK];
   if ((aov.mask&PtAovDefault) && (error=pt_aov_write(&aov,PtAovDefault,&e,tick))) goto done;
-  if (filter_here) pt_filter(&e,tmp);
+  if (filter_here && !e.filtered) pt_filter(&e,tmp);
   if ((error=pt_photons(&e))) goto done;
   if ((error=pt_shafts(&e))) goto done;
   if ((aov.mask&(PtAovMedia|PtAovMatte|PtAovLightGroups)) && (error=pt_aov_write(&aov,PtAovMedia|PtAovMatte|PtAovLightGroups,&e,tick))) goto done;

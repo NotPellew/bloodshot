@@ -9,6 +9,8 @@ layout(constant_id=6) const bool hasFog=false;
 layout(constant_id=7) const bool clearShadows=false;
 layout(constant_id=8) const bool hasPaint=false;
 
+#include "camera.glsl"
+
 struct Object {
     vec4 x,y,z,offset,base,emit,medium,finish,optic,detail,maps,pbr,coat,film;
     vec4 closeX,closeY,closeZ,closeOffset,cone,lamp,media,scatter;
@@ -16,28 +18,6 @@ struct Object {
     uint mesh,mask,span,light;
 };
 struct Vertex { vec4 a,b; };
-struct Pixel {
-    vec4 total,normalZ,tintRough;
-    uint id,samples;
-    float second,third;
-    vec4 worst,next;
-};
-layout(std430,binding=0) readonly buffer Camera {
-    vec4 eye,aim,sky,quality,limits,tuning,dome,air,dust,env,reuse;
-    vec4 closeEye,closeAim,shutter,lattice,probes,history,bank,box,extent;
-    uvec2 size;
-    uint top,lights,origin,rows,first,end,skyOffset;
-    uvec2 skySize;
-    uint mode;
-    float envP;
-    uint backdrop,diBase,diOrigin,diRows,diFields,cells,iteration,panes;
-    uint stellar,draws,orbit,count,coal,clusters;
-    vec4 domain;
-    float mapPitch;
-    uint pilots,mists;
-    float contactRange,contactLoss,fogSunInscatter,fogAnisotropy,fogPad;
-    vec4 fog0,fog1;
-} cam;
 layout(std430,binding=1) readonly buffer Instances { Object objects[]; };
 layout(std430,binding=2) readonly buffer Indices { uint indices[]; };
 layout(std430,binding=3) readonly buffer Vertices { Vertex vertices[]; };
@@ -49,7 +29,6 @@ layout(binding=8) uniform accelerationStructureEXT scene;
 layout(binding=9) uniform sampler2D atlas;
 layout(push_constant) uniform Tile { uint origin,rows,first,end; } tile;
 
-const uint none=0xffffffffu;
 const float pi=3.141592653589793,tau=2.*pi,far=1.e30;
 struct Ray { vec3 o,d; };
 struct Hit { float t; vec2 uv; uint id,tri; };
@@ -60,11 +39,6 @@ struct Surface {
     float rough,coatRough,metal,ao,footprint;
     bool front;
 };
-float peak(vec3 v) { return max(v.x,max(v.y,v.z)); }
-float sq(float x) { return x*x; }
-float luma(vec3 v) { return dot(v,vec3(.2126,.7152,.0722)); }
-float saturate(float x) { return clamp(x,0.,1.); }
-vec3 saturate(vec3 x) { return clamp(x,0.,1.); }
 vec3 unit(vec3 x) { return x*inversesqrt(max(1.e-32,dot(x,x))); }
 mat3 basis(vec3 z) {
     vec3 x=unit(abs(z.y)<.99 ? vec3(z.z,0,-z.x) : vec3(0,z.z,-z.y));

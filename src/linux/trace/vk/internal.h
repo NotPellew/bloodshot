@@ -79,6 +79,15 @@ typedef struct {
   VkPipeline handle;
 } Pipeline;
 typedef struct {
+  VkDescriptorSetLayout bindings;
+  VkDescriptorPool descriptors;
+  VkDescriptorSet sets[2];
+  VkPipelineLayout layout;
+  VkShaderModule shader;
+  VkPipeline gather,smooth;
+  Buffer guides,light[2],status;
+} Denoiser;
+typedef struct {
   void *module;
   VkInstance instance;
   VkPhysicalDevice gpu;
@@ -100,11 +109,13 @@ typedef struct {
   VkDescriptorSet set;
   VkPipelineLayout layout;
   VkPipelineCache cache;
+  uint64_t cacheHash;
   VkShaderModule shader;
   Pipeline pipelines[Variants];
   uint64_t tick;
   Geometry geo;
   Atlas atlas;
+  Denoiser denoiser;
   Buffer camera,draws,frame,lookup,tables,aux,pixels,read;
 } Vulkan;
 
@@ -144,5 +155,8 @@ const char *bs_vk_pipeline(Vulkan *v,unsigned bits,VkPipeline *p);
 void bs_vk_free_pipeline(Vulkan *v);
 void bs_vk_bind(Vulkan *v);
 const char *bs_vk_cache(Vulkan *v,uint64_t hash);
-void bs_vk_save(Vulkan *v,uint64_t hash);
+void bs_vk_save(Vulkan *v);
+const char *bs_vk_filter_begin(Vulkan *v,size_t pixels);
+const char *bs_vk_filter(Vulkan *v,const Exposure *e);
+void bs_vk_free_filter(Vulkan *v);
 #pragma GCC visibility pop

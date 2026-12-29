@@ -189,6 +189,7 @@ void bs_vk_close(Vulkan *v) {
       v->fn.DeviceWaitIdle(v->device);
       if (v->pool) v->fn.DestroyCommandPool(v->device,v->pool,NULL);
       for (unsigned i=0;i<Ring;i++) if (v->fences[i]) v->fn.DestroyFence(v->device,v->fences[i],NULL);
+      bs_vk_free_filter(v);
       bs_vk_free_pipeline(v);
       bs_vk_free_geometry(v);
       bs_vk_free_atlas(v);

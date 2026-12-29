@@ -110,6 +110,7 @@ const char *bs_vk_cache(Vulkan *v,uint64_t hash) {
     BS_VK(v->fn.CreatePipelineCache(v->device,&info,NULL,&cache));
   }
   v->cache=cache;
+  v->cacheHash=hash;
   if (getenv("BLOODSHOT_GPU_INFO"))
     fprintf(stderr,"trace: vulkan pipeline cache %s (%zu bytes)\n",loaded ? "loaded" : "cold",loaded ? size : 0);
   return NULL;
@@ -145,10 +146,10 @@ static void store(const PathChar *path,const void *data,size_t n) {
 #endif
 }
 
-void bs_vk_save(Vulkan *v,uint64_t hash) {
+void bs_vk_save(Vulkan *v) {
   PathChar path[PathSize];
   size_t size=0;
-  if (!location(v,hash,path) || v->fn.GetPipelineCacheData(v->device,v->cache,&size,NULL) ||
+  if (!location(v,v->cacheHash,path) || v->fn.GetPipelineCacheData(v->device,v->cache,&size,NULL) ||
       size<32 || size>MaxBlob) return;
   void *p=malloc(size);
   if (!p) return;
