@@ -161,6 +161,7 @@ typedef struct {
   unsigned control;
   bool stellar;
   struct TraceBuffers *device;
+  uint64_t vk_id; // Stable cache identity, independent of host address reuse.
   struct History *history;
   struct Fire *fire;
   struct PtMatExt *mat_ext;
