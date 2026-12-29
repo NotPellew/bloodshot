@@ -2,33 +2,32 @@
 /// CPU-only Linux. Set BLOODSHOT_TRACE=vulkan to require the live ICD tests.
 namespace bloodshot
 
-priv fn vulkan_panel(moving: bool) needs { Host } fails { Error } {
+priv fn vulkan_panel(deforming: bool) needs { Host } fails { Error } {
     let g = Geometry3D {}
-    let panel = g.add(Mesh3D.panel())
+    let end = Mesh3D.panel()
+    let panel = if deforming {
+        g.shutter_mesh(Mesh3D.panel(), end.positions.view_of(), end.normals.view_of())?
+    } else { g.add(Mesh3D.panel()) }
     let s = Scene3D {}
     s.begin(
         Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 45.0 },
         Trace3D { spp: 1u32, bounces: 1u32 },
     )
-    if moving {
-        s.moving_instance(panel, Transform3D {}, Transform3D.at(v3(0.2, 0.0, 0.0)), Material3D {})
-    } else {
-        s.instance(panel, Transform3D {}, Material3D {})
-    }
+    s.instance(panel, Transform3D {}, Material3D {})
     let _ = trace_size(g, s, 8u32, 8u32)?
 }
 
-test "bloodshot: forced Vulkan rejects motion before discovery and fails closed without an ICD" {
+test "bloodshot: forced Vulkan rejects deforming meshes before discovery and fails closed without an ICD" {
     if std.os.target_os() != 0u8 { return }
     provide { Host, std.sys.SystemEnv, std.sys.SystemProcess } {
         if std.sys.Env.var("BLOODSHOT_VULKAN_ERROR_CHILD") is .Some(_) {
-            for moving in [true, false] {
+            for deforming in [true, false] {
                 let reason = try {
-                    vulkan_panel(moving)?
+                    vulkan_panel(deforming)?
                     ""
                 } catch { Error { detail, .. } => detail }
                 assert reason.contains("Vulkan")
-                if moving { assert reason.contains("moving instances") }
+                if deforming { assert reason.contains("deforming meshes") }
             }
             return
         }
@@ -169,5 +168,35 @@ test "bloodshot: two stochastic cutouts in one mesh transmit independently" {
         for i in 0..rgba.len()/4 { red += rgba[4*i] }
         let pass = 127.0f32 / 255.0
         assert (red / 187.0 - pass*pass).abs() < 0.025
+    }
+}
+
+// Eye and placement travel together, so the edge stays on one pixel boundary
+// only if both are read at the same instant of the shutter.
+test "bloodshot: Vulkan moves the pupil and a placement on one shutter tick" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemEnv } {
+        if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let open = Camera3D.photograph(v3(0.0, 0.0, 3.0), v3(0.0, 0.0, 0.0), 3.0, 0.024, 0.036, 0.52)
+        let track = v3(1.25, 0.0, 0.0)
+        let close = Camera3D { eye: open.eye.add(track), target: open.target.add(track), ..open }
+        let card = Transform3D.at(v3(-1.5, 0.0, 0.0)).scaled(3.0, 3.0, 1.0)
+        let mat = Material3D { emission: v3(1.0, 0.0, 0.0) }
+        for spin in [false, true] {
+            let s = Scene3D {}
+            s.begin_shutter(open, close, Trace3D { spp: 24u32, bounces: 1u32, environment: v3(0.0, 0.0, 1.0) })
+            let end = Transform3D { origin: card.origin.add(track), ..card }
+            if spin { s.moving_instance_trs(panel, card, end, mat) } else { s.moving_instance(panel, card, end, mat) }
+            let px = trace_size(g, s, 48u32, 32u32)?
+            for y in 0..32 {
+                for x in 0..48 {
+                    let i = (y * 48 + x) * 4
+                    assert px[i] == (if x < 24 { 1.0f32 } else { 0.0f32 })
+                    assert px[i] + px[i + 2] == 1.0
+                }
+            }
+        }
     }
 }

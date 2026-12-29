@@ -19,6 +19,7 @@ float roughVariance(vec3 normal,float strength) {
 }
 Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster) {
     Object m=objects[h.id];
+    pose(m);
     uvec3 ix=corners(h.id,h.tri);
     Vertex a=vertices[ix.x],b=vertices[ix.y],c=vertices[ix.z];
     mat3 tr=mat3(m.x.xyz,m.y.xyz,m.z.xyz);

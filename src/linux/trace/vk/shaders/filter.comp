@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "camera.glsl"
 // Edge-aware à trous, on the device that traced the frame. Mirrors ../../filter.c
-// for a spatial exposure with a still camera, the only kind vk_supports accepts.
+// for a spatial exposure, the only kind vk_supports accepts.
 // Compare the two after any change: BLOODSHOT_AOV_DIR keeps the filter on the CPU.
 layout(constant_id=0) const bool packing=false;
 struct Guide {
@@ -24,6 +24,7 @@ const uint wide=8u;
 const float uncapped=1.e30;
 const float kernel[5]=float[5](1.,4.,6.,4.,1.);
 int width,height;
+float slope;
 uint plane;
 
 // Test the bits: a compiler may assume that isnan() is never true.
@@ -129,7 +130,7 @@ void smoothInside(ivec2 p,uint at,Guide g) {
     float cap=rough<0. ? .08+2.*gclum+sqrt(gcw) : uncapped;
     float phiN=sq(cam.tuning.x),phiZ=cam.tuning.y*float(stride);
     bool lobe=(cam.mode&wide)==0u && rough>=0. && rough<.5;
-    float d2Unit=sq(float(stride)*2.*cam.eye.w*g.normalZ.w/float(height)),r4=sq(sq(rough));
+    float d2Unit=sq(float(stride)*2.*slope*g.normalZ.w/float(height)),r4=sq(sq(rough));
     Lobe diffuse=Lobe(vec3(0),0.,0.,0.),gloss=diffuse;
     for (int j=-2;j<=2;j++) for (int i=-2;i<=2;i++) {
         ivec2 a=p+stride*ivec2(i,j);
@@ -187,12 +188,17 @@ void main() {
     uint at=p.y*cam.size.x+p.x;
     if (packing) { gather(at); return; }
 
+    // A moving camera is judged at the middle of its exposure.
+    bool moves=cam.closeEye.w>0.;
+    slope=moves ? .5*(cam.eye.w+cam.closeEye.w) : cam.eye.w;
     Guide g=guides[at];
     float coverage=pass.last!=0u ? saturate(cam.history.z) : 0.;
     bool edge=g.id==mixedId;
-    if (!edge && coverage>0. && g.id!=none && cam.eye.w>0. && (cam.mode&wide)==0u) {
-        float pupil=cam.sky.w*float(height)/(2.*cam.eye.w);
-        float blur=smoothstep(.45,2.4,pupil*abs(1./max(.0001,g.normalZ.w)-1./cam.aim.w));
+    if (!edge && coverage>0. && g.id!=none && slope>0. && (cam.mode&wide)==0u) {
+        float radius=moves ? .5*(cam.sky.w+cam.shutter.x) : cam.sky.w;
+        float focus=moves ? .5*(1./cam.aim.w+1./cam.closeAim.w) : 1./cam.aim.w;
+        float pupil=radius*float(height)/(2.*slope);
+        float blur=smoothstep(.45,2.4,pupil*abs(1./max(.0001,g.normalZ.w)-focus));
         if (blur>0.) { edge=true; coverage*=blur; }
     }
     if (edge ? coverage==0. : g.tintRough.w<0. && pass.index>=2u && coverage==0.) {

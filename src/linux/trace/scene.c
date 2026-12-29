@@ -356,6 +356,7 @@ const char *pt_world(World *w,Scene *s,const float *c) {
         Box end=box_transform(local,o->close);
         boxes[j]=include(include(boxes[j],end.min),end.max);
       }
+      o->sweep=boxes[j];
     }
     if (kind==BS_DRAW_REGOLITH && m->medium.w<=1) w->orbit=o;
     if (kind==BS_DRAW_PLUME) w->pilot=m;

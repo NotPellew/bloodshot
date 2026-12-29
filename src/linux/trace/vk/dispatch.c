@@ -27,7 +27,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     return "Vulkan does not support linear environment filtering";
   // Nested, rough and split-slab transport must match gpu/path.wgsl.inc first.
   if (w->glass) return "Vulkan does not support glass";
-  if (w->bank->deform || c[BS_CAM_CLOSE_TAN_HALF_FOV]) return "Vulkan does not support motion blur";
+  if (w->bank->deform) return "Vulkan does not support deforming meshes";
   if (c[BS_CAM_DI_CANDIDATES]) return "Vulkan does not support reservoir reuse";
   if (c[BS_CAM_PROBE_ITERS]) return "Vulkan does not support probe grids";
   if (c[BS_CAM_AIR_SIGMA_A] || c[BS_CAM_AIR_SIGMA_S]) return "Vulkan does not support participating air";
@@ -36,7 +36,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   if (w->mists) return "Vulkan does not support mist";
   if (w->stellar) return "Vulkan does not support stars";
   if (w->dispersion) return "Vulkan does not support dispersion";
-  unsigned key=0;
+  unsigned key=c[BS_CAM_CLOSE_TAN_HALF_FOV] ? ShutterOn : 0;
   if (w->fog0.x) key|=FogOn;
   if (w->glass) key|=GlassOn;
   if (w->panes || (w->glass && c[BS_CAM_DENOISE_PASSES] && c[BS_CAM_FIREFLY_LIMIT] && c[BS_CAM_BOUNCES]>=4))
@@ -44,7 +44,11 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
     const Material *m=&o->m;
-    if (o->moves || o->canopy) return "Vulkan does not support moving instances";
+    if (o->canopy) return "Vulkan does not support canopies";
+    if (o->moves) {
+      if (m->finish.w!=BS_DRAW_INSTANCE) return "Vulkan does not support moving lights or fields";
+      key|=ShutterOn;
+    }
     if (pt_ext_active(o->ext,o->mask!=0u)) return "Vulkan does not support extended materials";
     switch ((int)m->finish.w) {
       case BS_DRAW_FOG: case BS_DRAW_CONTACT_SHADOWS: continue;
@@ -138,6 +142,12 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count) {
     d.nx.xyz=o->dual.x; d.nx.w=o->area;
     d.ny.xyz=o->dual.y; d.ny.w=o->pmf;
     d.nz.xyz=o->dual.z; d.nz.w=o->cdf;
+    if (o->moves && o->mask) {
+      // See traceMoving. Floats hold sixteen-bit integers exactly.
+      VkDeviceAddress a=v->geo.meshes[o->mesh].solo.address;
+      d.nx.xyz=v3(a&65535u,a>>16&65535u,a>>32&65535u);
+      d.ny.x=a>>48;
+    }
     objects[j]=d;
   }
   VkBufferCopy cam={0,0,sizeof b},draws={sizeof b,0,bytes};

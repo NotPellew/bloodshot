@@ -8,10 +8,16 @@ static void destroy(Vulkan *v,Accel *a) {
   *a=(Accel){0};
 }
 
+static void drop(Vulkan *v,Bottom *m) {
+  destroy(v,&m->solo);
+  destroy(v,&m->tree);
+}
+
 void bs_vk_free_geometry(Vulkan *v) {
   Geometry *g=&v->geo;
   destroy(v,&g->top);
-  for (unsigned i=0;i<g->count;i++) destroy(v,&g->meshes[i].tree);
+  destroy(v,&g->box);
+  for (unsigned i=0;i<g->count;i++) drop(v,g->meshes+i);
   free(g->meshes);
   bs_vk_free(v,&g->vertices);
   bs_vk_free(v,&g->indices);
@@ -38,7 +44,7 @@ static const char *bank(Vulkan *v,const Bank *b,uint64_t owner) {
   if (g->count!=n) {
     Bottom *meshes=calloc(n,sizeof *meshes);
     if (!meshes) return "Vulkan mesh table allocation failed";
-    for (unsigned i=n;i<g->count;i++) destroy(v,&g->meshes[i].tree);
+    for (unsigned i=n;i<g->count;i++) drop(v,g->meshes+i);
     if (g->count) memcpy(meshes,g->meshes,(g->count<n ? g->count : n)*sizeof *meshes);
     free(g->meshes);
     g->meshes=meshes;
@@ -56,7 +62,7 @@ static const char *bank(Vulkan *v,const Bank *b,uint64_t owner) {
     if (m->tree.handle && (!all || memcmp(&s,&m->span,sizeof s) ||
         memcmp((float *)g->vertexCopy.host+8ull*s.start,b->vertices+8ull*s.start,32ull*(s.count&CountMask)) ||
         memcmp((uint32_t *)g->indexCopy.host+s.index,b->indices+s.index,4ull*s.length)))
-      destroy(v,&m->tree);
+      drop(v,m);
     m->span=s;
   }
   if (all) BS_CHECK(upload(v,&g->indexCopy,&g->indices,b->indices,0,4ull*b->ni));
@@ -73,31 +79,38 @@ typedef struct {
   VkAccelerationStructureBuildRangeInfoKHR range;
 } Build;
 
-static const char *plan(Vulkan *v,Accel *a,Build *b,Span *span,unsigned count,size_t *scratch) {
-  Geometry *g=&v->geo;
-  VkAccelerationStructureGeometryKHR *shape=&b->shape;
-  shape->sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
-  if (span) {
-    if (count>v->limits.maxPrimitiveCount) return "Vulkan mesh exceeds device primitive count";
-    shape->geometryType=VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-    shape->flags=VK_GEOMETRY_OPAQUE_BIT_KHR;
-    shape->geometry.triangles=(VkAccelerationStructureGeometryTrianglesDataKHR){
+static VkAccelerationStructureGeometryKHR triangles(const Geometry *g,Span s) {
+  return (VkAccelerationStructureGeometryKHR){.sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+    .geometryType=VK_GEOMETRY_TYPE_TRIANGLES_KHR,.flags=VK_GEOMETRY_OPAQUE_BIT_KHR,
+    .geometry.triangles={
       .sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
-      .vertexFormat=VK_FORMAT_R32G32B32_SFLOAT,
-      .vertexData.deviceAddress=g->vertices.address+32ull*span->start,
-      .vertexStride=32,.maxVertex=(span->count&CountMask)-1,
-      .indexType=VK_INDEX_TYPE_UINT32,.indexData.deviceAddress=g->indices.address+4ull*span->index};
-  } else {
-    shape->geometryType=VK_GEOMETRY_TYPE_INSTANCES_KHR;
-    shape->geometry.instances=(VkAccelerationStructureGeometryInstancesDataKHR){
-      .sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
-      .data.deviceAddress=g->instances.address};
-  }
+      .vertexFormat=VK_FORMAT_R32G32B32_SFLOAT,.vertexData.deviceAddress=g->vertices.address+32ull*s.start,
+      .vertexStride=32,.maxVertex=(s.count&CountMask)-1,
+      .indexType=VK_INDEX_TYPE_UINT32,.indexData.deviceAddress=g->indices.address+4ull*s.index}};
+}
+static VkAccelerationStructureGeometryKHR unit_box(VkDeviceAddress at) {
+  return (VkAccelerationStructureGeometryKHR){.sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+    .geometryType=VK_GEOMETRY_TYPE_AABBS_KHR,
+    .geometry.aabbs={.sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR,
+      .data.deviceAddress=at,.stride=sizeof(VkAabbPositionsKHR)}};
+}
+static VkAccelerationStructureGeometryKHR instances(VkDeviceAddress at) {
+  return (VkAccelerationStructureGeometryKHR){.sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+    .geometryType=VK_GEOMETRY_TYPE_INSTANCES_KHR,
+    .geometry.instances={.sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+      .data.deviceAddress=at}};
+}
+
+static const char *plan(Vulkan *v,Accel *a,Build *b,VkAccelerationStructureGeometryKHR shape,
+                        unsigned count,size_t *scratch) {
+  if (count>v->limits.maxPrimitiveCount) return "Vulkan mesh exceeds device primitive count";
+  b->shape=shape;
+  bool top=shape.geometryType==VK_GEOMETRY_TYPE_INSTANCES_KHR;
   b->info=(VkAccelerationStructureBuildGeometryInfoKHR){
     .sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-    .type=span ? VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR : VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+    .type=top ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
     .flags=VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
-    .mode=VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,.geometryCount=1,.pGeometries=shape};
+    .mode=VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,.geometryCount=1,.pGeometries=&b->shape};
   b->range.primitiveCount=count;
   VkAccelerationStructureBuildSizesInfoKHR sizes={
     .sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
@@ -123,11 +136,27 @@ static const char *plan(Vulkan *v,Accel *a,Build *b,Span *span,unsigned count,si
   return NULL;
 }
 
+typedef VkAccelerationStructureInstanceKHR Instance;
+static void place(Instance *to,Pose p) {
+  for (unsigned k=0;k<3;k++) {
+    float *row=to->transform.matrix[k];
+    row[0]=p.b.x[k]; row[1]=p.b.y[k]; row[2]=p.b.z[k]; row[3]=p.o[k];
+  }
+}
+// The unit box, stretched over a draw's sweep. Never flat: a moving sheet
+// must not slip between the two sides of its own bounds.
+static Pose stretch(Box b) {
+  V pad=1.e-5f*(b.max-b.min+vmax(vabs(b.min),vabs(b.max)))+rgb(1.e-6f);
+  V low=b.min-pad,size=b.max+pad-low;
+  return (Pose){{v3(size.x,0,0),v3(0,size.y,0),v3(0,0,size.z)},low};
+}
+
 static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built) {
   Geometry *g=&v->geo;
-  BS_CHECK(bs_vk_buffer(v,&g->instances,w->count*sizeof(VkAccelerationStructureInstanceKHR),
-                        BS_INPUT|BS_ADDRESS,true));
-  VkAccelerationStructureInstanceKHR *instances=g->instances.host;
+  // The scene's instances, one for each mesh's own top level, then the unit box.
+  size_t solo=w->count,box=(solo+g->count)*sizeof(Instance);
+  BS_CHECK(bs_vk_buffer(v,&g->instances,box+sizeof(VkAabbPositionsKHR),BS_INPUT|BS_ADDRESS,true));
+  Instance *list=g->instances.host;
   size_t scratch=0;
   unsigned count=0;
   for (unsigned i=0;i<w->count;i++) {
@@ -135,19 +164,34 @@ static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built
     if (!o->mask) continue;
     Bottom *m=&g->meshes[o->mesh];
     if (!m->tree.handle) {
-      BS_CHECK(plan(v,&m->tree,builds+*built,&m->span,m->span.length/3,&scratch));
+      BS_CHECK(plan(v,&m->tree,builds+*built,triangles(g,m->span),m->span.length/3,&scratch));
       (*built)++;
     }
-    VkAccelerationStructureInstanceKHR instance={
-      .instanceCustomIndex=i,.mask=o->mask,.accelerationStructureReference=m->tree.address,
+    Instance instance={.instanceCustomIndex=i,.mask=o->mask,.accelerationStructureReference=m->tree.address,
       .flags=fabsf(o->m.pbr.w)>1 ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR : 0};
-    for (unsigned k=0;k<3;k++) {
-      float *row=instance.transform.matrix[k];
-      row[0]=o->open.b.x[k]; row[1]=o->open.b.y[k]; row[2]=o->open.b.z[k]; row[3]=o->open.o[k];
+    place(&instance,o->open);
+    if (o->moves) {
+      if (!g->box.handle) {
+        VkAabbPositionsKHR unit={0,0,0,1,1,1};
+        memcpy((char *)g->instances.host+box,&unit,sizeof unit);
+        BS_CHECK(plan(v,&g->box,builds+*built,unit_box(g->instances.address+box),1,&scratch));
+        (*built)++;
+      }
+      if (!m->solo.handle) {
+        Instance alone={.mask=255,.accelerationStructureReference=m->tree.address};
+        place(&alone,(Pose){{v3(1,0,0),v3(0,1,0),v3(0,0,1)},rgb(0)});
+        list[solo+o->mesh]=alone;
+        BS_CHECK(plan(v,&m->solo,builds+*built,
+                      instances(g->instances.address+(solo+o->mesh)*sizeof(Instance)),1,&scratch));
+        (*built)++;
+      }
+      instance.accelerationStructureReference=g->box.address;
+      instance.flags=0;
+      place(&instance,stretch(o->sweep));
     }
-    instances[count++]=instance;
+    list[count++]=instance;
   }
-  BS_CHECK(plan(v,&g->top,builds+*built,NULL,count,&scratch));
+  BS_CHECK(plan(v,&g->top,builds+*built,instances(g->instances.address),count,&scratch));
   // Reuse one aligned scratch range. Each barrier protects both scratch
   // reuse and the read of completed bottom levels by the top-level build.
   size_t align=v->limits.minAccelerationStructureScratchOffsetAlignment;
@@ -175,7 +219,8 @@ static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built
 const char *bs_vk_geometry(Vulkan *v,const World *w,uint64_t owner,unsigned *built) {
   BS_CHECK(bank(v,w->bank,owner));
   unsigned max=w->count<v->geo.count ? w->count : v->geo.count;
-  Build *builds=calloc(max+1ull,sizeof *builds);
+  // Each mesh can need its tree and a top level. The box and the scene follow.
+  Build *builds=calloc(2ull*max+2,sizeof *builds);
   if (!builds) return "Vulkan AS plan allocation failed";
   const char *error=record(v,w,builds,built);
   free(builds);

@@ -8,6 +8,7 @@ layout(constant_id=5) const bool hasAlpha=false;
 layout(constant_id=6) const bool hasFog=false;
 layout(constant_id=7) const bool clearShadows=false;
 layout(constant_id=8) const bool hasPaint=false;
+layout(constant_id=9) const bool hasShutter=false;
 
 #include "camera.glsl"
 
@@ -71,27 +72,20 @@ float draw(Net n,uint axis) {
     return number(bitfieldReverse(x));
 }
 vec2 disk(float a,float b) { return vec2(cos(tau*a),sin(tau*a))*sqrt(b); }
-mat3 cameraAxes() {
-    vec3 f=unit(cam.aim.xyz-cam.eye.xyz);
-    vec3 r=vec3(-f.z,0,f.x);
-    r=dot(r,r)>1.e-12 ? unit(r) : vec3(1,0,0);
-    float roll=radians(cam.bank.x);
-    r=cos(roll)*r-sin(roll)*cross(r,f);
-    return mat3(r,cross(r,f),f);
+#include "motion.glsl"
+vec3 pinhole(Lens l,vec2 p) {
+    vec2 uv=(p*2.-vec2(cam.size))*vec2(1,-1)*l.slope/float(cam.size.y);
+    return l.axes*vec3(uv,1);
 }
-vec3 pinhole(mat3 axes,vec2 p) {
-    vec2 uv=(p*2.-vec2(cam.size))*vec2(1,-1)*cam.eye.w/float(cam.size.y);
-    return axes*vec3(uv,1);
-}
-Ray primary(mat3 axes,vec2 p,Net n) {
-    vec3 d=pinhole(axes,p+vec2(draw(n,0u),draw(n,1u)));
-    if (cam.sky.w<=0.) return Ray(cam.eye.xyz,unit(d));
+Ray primary(Lens l,vec2 p,Net n) {
+    vec3 d=pinhole(l,p+vec2(draw(n,0u),draw(n,1u)));
+    if (l.radius<=0.) return Ray(l.eye,unit(d));
     float a=draw(n,2u),b=draw(n,3u),blades=cam.bank.z;
     vec2 q=disk(a,b);
     if (blades>=3.) {
         float k=a*blades,r=floor(k)/blades+cam.bank.w/360.;
         q=mix(disk(r,1.),disk(r+1./blades,1.),fract(k))*sqrt(b);
     }
-    vec3 delta=(axes[0]*q.x+axes[1]*q.y)*cam.sky.w;
-    return Ray(cam.eye.xyz+delta,unit(d*cam.aim.w-delta));
+    vec3 delta=(l.axes[0]*q.x+l.axes[1]*q.y)*l.radius;
+    return Ray(l.eye+delta,unit(d*l.focus-delta));
 }

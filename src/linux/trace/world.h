@@ -80,6 +80,7 @@ typedef struct {
   Mesh *canopy;
   Pose open,close;
   Axes dual;
+  Box sweep; // world bounds over the whole shutter, set when it moves
   uint32_t mesh,mask;
   bool moves,null_med;
   float area,pmf,cdf;

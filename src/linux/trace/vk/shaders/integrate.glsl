@@ -104,9 +104,9 @@ void splitLamp(inout Result result,inout vec3 before,vec3 diffPart,vec3 value,fl
     before+=value;
 }
 
-Result integrate(mat3 axes,vec2 pos,uint pixel,Net n) {
+Result integrate(Lens lens,vec2 pos,uint pixel,Net n) {
     Result result=Result(vec3(0),vec3(0),none,vec4(0,0,0,60000),vec4(1,1,1,-1),0.);
-    Path p=Path(primary(axes,pos,n),1u,none,vec3(1),vec3(0),2.*cam.eye.w/float(cam.size.y),false,false);
+    Path p=Path(primary(lens,pos,n),1u,none,vec3(1),vec3(0),2.*lens.slope/float(cam.size.y),false,false);
     float pdf=0.,width=0.,minAlpha=0.,walked=0.,opacity=0.;
     bool fogPath=true;
     // The first surface divides later light between its diffuse and glossy lobes.
@@ -125,7 +125,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n) {
         }
         if (depth==0u) {
             result.id=hit.id;
-            result.normalZ.w=hit.t*dot(r.d,axes[2]);
+            result.normalZ.w=hit.t*dot(r.d,lens.axes[2]);
         } else if (depth==1u) result.second=hit.t;
         if (hasFog && !terminal && fogPath && p.inside==none) {
             vec4 haze=fog(r,hit.t,walked,opacity);
@@ -157,7 +157,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n) {
         }
         if (terminal) break;
         width+=p.spread*hit.t;
-        Surface s=surfaceAt(hit,r,width,depth==0u ? axes : basis(r.d),depth==0u);
+        Surface s=surfaceAt(hit,r,width,depth==0u ? lens.axes : basis(r.d),depth==0u);
         if (m.pbr.y!=0.) {
             vec3 em=s.emission;
             float ds=1.,ss=1.;

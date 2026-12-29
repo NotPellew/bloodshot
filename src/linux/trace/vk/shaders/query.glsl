@@ -25,6 +25,28 @@ bool covered(uint id,uint tri,vec2 q,Ray r) {
     key=hash32((key+a.y)^b.y);
     return alpha>number(hash32((key+a.z)^b.z));
 }
+// A moving draw enters the scene as a box around its whole sweep. Trace its own
+// mesh where it is right now. The packet carries that structure's address in
+// sixteen-bit parts, in the slots of the fixed dual a moving draw cannot have.
+Hit traceMoving(uint id,Ray r,float start,float end,bool anyHit) {
+    Object m=objects[id];
+    uvec4 k=uvec4(m.nx.xyz,m.ny.x);
+    pose(m);
+    mat3 dual=mat3(m.nx.xyz,m.ny.xyz,m.nz.xyz);
+    uint flags=abs(m.pbr.w)>1. ? gl_RayFlagsNoOpaqueEXT : gl_RayFlagsOpaqueEXT;
+    if (anyHit) flags|=gl_RayFlagsTerminateOnFirstHitEXT;
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query,accelerationStructureEXT(k.xz|(k.yw<<16u)),flags,255u,
+                          (r.o-m.offset.xyz)*dual,start,r.d*dual,end);
+    while (rayQueryProceedEXT(query))
+        if (covered(id,rayQueryGetIntersectionPrimitiveIndexEXT(query,false),
+                    rayQueryGetIntersectionBarycentricsEXT(query,false),r))
+            rayQueryConfirmIntersectionEXT(query);
+    if (rayQueryGetIntersectionTypeEXT(query,true)==gl_RayQueryCommittedIntersectionNoneEXT)
+        return Hit(end,vec2(0),none,none);
+    return Hit(rayQueryGetIntersectionTEXT(query,true),rayQueryGetIntersectionBarycentricsEXT(query,true),
+               id,rayQueryGetIntersectionPrimitiveIndexEXT(query,true));
+}
 Hit traceRay(Ray r,uint mask,float start,float end,uint skip,bool anyHit) {
     start=max(start,1.e-30);
     if (!(end>start)) return Hit(end,vec2(0),none,none);
@@ -32,15 +54,24 @@ Hit traceRay(Ray r,uint mask,float start,float end,uint skip,bool anyHit) {
     uint flags=anyHit ? gl_RayFlagsTerminateOnFirstHitEXT : 0u;
     if (skip!=0u) flags|=gl_RayFlagsNoOpaqueEXT;
     rayQueryInitializeEXT(query,scene,flags,mask,r.o,start,r.d,end);
+    Hit moving=Hit(end,vec2(0),none,none);
     while (rayQueryProceedEXT(query)) {
         uint id=rayQueryGetIntersectionInstanceCustomIndexEXT(query,false);
         if (skip!=0u && objects[id].finish.w==0. && ((uint(objects[id].offset.w)>>1)&255u)==skip) { skippedCaster=true; continue; }
+        if (hasShutter && rayQueryGetIntersectionTypeEXT(query,false)==gl_RayQueryCandidateIntersectionAABBEXT) {
+            float nearest=rayQueryGetIntersectionTypeEXT(query,true)==gl_RayQueryCommittedIntersectionNoneEXT ?
+                end : rayQueryGetIntersectionTEXT(query,true);
+            Hit h=traceMoving(id,r,start,nearest,anyHit);
+            if (h.id!=none) { moving=h; rayQueryGenerateIntersectionEXT(query,h.t); }
+            continue;
+        }
         if (covered(id,rayQueryGetIntersectionPrimitiveIndexEXT(query,false),
                     rayQueryGetIntersectionBarycentricsEXT(query,false),r))
             rayQueryConfirmIntersectionEXT(query);
     }
-    if (rayQueryGetIntersectionTypeEXT(query,true)==gl_RayQueryCommittedIntersectionNoneEXT)
-        return Hit(end,vec2(0),none,none);
+    uint kind=rayQueryGetIntersectionTypeEXT(query,true);
+    if (kind==gl_RayQueryCommittedIntersectionNoneEXT) return Hit(end,vec2(0),none,none);
+    if (hasShutter && kind==gl_RayQueryCommittedIntersectionGeneratedEXT) return moving;
     return Hit(rayQueryGetIntersectionTEXT(query,true),rayQueryGetIntersectionBarycentricsEXT(query,true),
                rayQueryGetIntersectionInstanceCustomIndexEXT(query,true),rayQueryGetIntersectionPrimitiveIndexEXT(query,true));
 }
@@ -64,6 +95,7 @@ vec3 visibility(Ray r,float dist,uint skip) {
         Hit h=traceRay(r,2u,start,end,skip,false);
         if (h.id==none) return transmission;
         Object m=objects[h.id];
+        pose(m);
         bool tinted=m.finish.w==0. && (uint(m.offset.w)&512u)!=0u && m.lamp.w>0.;
         if (m.medium.w<=1. || (!tinted && !automatic)) return vec3(0);
         if (tinted && ++seen>8u) return vec3(0);

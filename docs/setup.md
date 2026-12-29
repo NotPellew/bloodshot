@@ -233,10 +233,9 @@ For example, the 1080p frame alone needs a storage buffer of about 190 MiB.
 Set `BLOODSHOT_GPU_INFO=1` to see the adapter, fallback reason, cache status,
 dispatch count and number of mesh acceleration structures rebuilt.
 
-The direct path handles static triangle meshes, changing instance transforms
-between frames, visibility and reflection sets, vertex paint, GGX, metal,
-clearcoat, diffuse transmission, smooth dielectric glass, thin walls and
-emission. It supports filtered material maps, area lights, spherical or
+The direct path handles rigid triangle meshes, instance and camera motion
+within the shutter, changing instance transforms between frames, visibility and reflection sets, vertex paint, GGX, metal,
+clearcoat, diffuse transmission and emission. It supports filtered material maps, area lights, spherical or
 point sources, spotlights, directional disks, HDR environments, depth of
 field, analytic height fog, contact shadows, spatial denoising and
 `BLOODSHOT_AOV_DIR`. Each rendering thread retains mesh acceleration structures
@@ -246,20 +245,19 @@ multiple importance sampling. Shader execution reordering stays off.
 
 Each submission traces at most eight samples per pixel for a horizontal
 slice. Slice height shrinks as resolution or bounce count rises. Up to eight
-submissions can be in flight. The tracer reads back the completed frame and
-its guides together. These bounds reduce watchdog risk on Windows; the
+submissions can be in flight. The spatial denoiser runs on the same device, and
+only its result is read back. With `BLOODSHOT_AOV_DIR` or a pass reveal, the
+samples and guides are read back instead and the CPU denoises them. These bounds reduce watchdog risk on Windows; the
 execution time of a batch still depends on the GPU and scene.
 
-`auto` hands unsupported scenes to wgpu. These include shutter motion and
-deformation, temporal history, reservoir reuse, probe grids, photons,
-participating air, mist, plumes, grooms, stars, terrain, regolith, pane and
-shell optics, dispersion, rough or scattering transmission, subsurface
-scattering, fibers, fuzz, procedural detail, weathering, wetness, print and
+`auto` hands unsupported scenes to wgpu. These include meshes
+that deform within the shutter, glass, sphere clouds, volume media, temporal
+history, reservoir reuse, probe grids, photons, participating air, mist, plumes,
+grooms, stars, terrain, regolith, pane and shell optics, subsurface scattering, fibers, fuzz, procedural detail, weathering, wetness, print and
 parallax. Auxiliary coat and occlusion maps require ordinary instances.
-On these platforms **alpha maps require direct Vulkan**. Ordinary instances
-use linear red coverage: a positive cutoff keeps values at or above the
-cutoff; zero samples fractional coverage. Unsupported combinations fail
-instead of tracing opaque surfaces. Holdouts remain unsupported.
+Alpha maps use linear red coverage on ordinary instances: a positive cutoff
+keeps values at or above the cutoff; zero samples fractional coverage. wgpu does
+not support them, so a scene that also needs another tracer falls to the CPU.
 
 The driver pipeline cache lives in `${XDG_CACHE_HOME:-$HOME/.cache}/bloodshot/vk-pso/`
 or `%LOCALAPPDATA%\bloodshot\vk-pso\`. Device, driver, cache UUID and shader

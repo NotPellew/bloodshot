@@ -39,7 +39,7 @@ static_assert(sizeof(Tile)==16);
 
 enum { Ring=8, Variants=8, BS_MAP_PLANES=16,
        MapsOn=1, GlossOn=2, GlassOn=4, CoatOn=8, SunOn=16, AlphaOn=32,
-       FogOn=64, ClearShadow=128, Painted=256, Specializations=9 };
+       FogOn=64, ClearShadow=128, Painted=256, ShutterOn=512, Specializations=10 };
 typedef struct {
   VkBuffer handle;
   VkDeviceMemory memory;
@@ -52,8 +52,9 @@ typedef struct {
   VkAccelerationStructureKHR handle;
   VkDeviceAddress address;
 } Accel;
+// A moving draw is traced in a top level of its own, holding only its mesh.
 typedef struct {
-  Accel tree;
+  Accel tree,solo;
   Span span;
 } Bottom;
 typedef struct {
@@ -61,7 +62,7 @@ typedef struct {
   Buffer vertices,indices,vertexCopy,indexCopy,instances,scratch;
   Bottom *meshes;
   unsigned count;
-  Accel top;
+  Accel top,box;
 } Geometry;
 typedef struct {
   uint64_t owner,version;
