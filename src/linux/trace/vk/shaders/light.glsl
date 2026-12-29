@@ -363,10 +363,10 @@ struct Split { vec3 total, diff; };
 Split direct(Surface s, Closure l, Net n, uint key, bool last) {
     if (cam.lights == 0u && cam.envP <= 0.0) return Split(vec3(0.0), vec3(0.0));
     vec3 u = vec3(draw(n, key + 5u), draw(n, key + 6u), draw(n, key + 7u));
-    vec3 p = offset(s.point, s.geometric);
+    vec3 p = offset(s, s.geometric);
     LightSample light = proposeLight(p, u.x, u.y, u.z);
     if (l.through > 0.0 && dot(light.d, s.axes[2]) < 0.0) {
-        p = offset(s.point, -s.geometric);
+        p = offset(s, -s.geometric);
         light = proposeLight(p, u.x, u.y, u.z);
     }
     if (!(light.pdf > 0.0) || peak(light.power) <= 0.0) return Split(vec3(0.0), vec3(0.0));

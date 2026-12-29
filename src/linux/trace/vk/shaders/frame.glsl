@@ -39,6 +39,7 @@ struct Surface {
     vec3 point,geometric,base,emission;
     float rough,coatRough,metal,ao,footprint;
     bool front;
+    float err; // how far rounding may put the point off its triangle
 };
 vec3 unit(vec3 x) { return x*inversesqrt(max(1.e-32,dot(x,x))); }
 mat3 basis(vec3 z) {
@@ -49,6 +50,11 @@ vec3 offset(vec3 p,vec3 n) {
     ivec3 delta=ivec3(256.*n);
     vec3 bumped=intBitsToFloat(floatBitsToInt(p)+mix(delta,-delta,lessThan(p,vec3(0))));
     return mix(bumped,p+n/65536.,lessThan(abs(p),vec3(.03125)));
+}
+// Start past a large triangle's own rounding, as pt_offset does.
+vec3 offset(Surface s,vec3 n) {
+    vec3 q=offset(s.point,n);
+    return dot(q-s.point,n)>=s.err ? q : offset(s.point+n*s.err,n);
 }
 float dielectric(float ci,float eta,float ct) {
     if (ct<=0.) return 1.;

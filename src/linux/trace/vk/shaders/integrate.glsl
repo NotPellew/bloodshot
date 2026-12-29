@@ -75,7 +75,7 @@ void glass(inout Path path,inout vec3 light,Hit h,Surface s,uint bounce,uint dep
         float prob=(rho.x+rho.y+rho.z)/3.;
         vec3 radiance;
         if (path.inside==none && depth+1u<uint(cam.quality.y) && depth<4u &&
-            glint(Ray(offset(s.point,s.geometric),d),bounce,radiance)) {
+            glint(Ray(offset(s,s.geometric),d),bounce,radiance)) {
             light+=path.weight*rho*radiance;
             prob=0.;
         }
@@ -93,7 +93,7 @@ void glass(inout Path path,inout vec3 light,Hit h,Surface s,uint bounce,uint dep
         path.lastGloss=vec3(1);
         if (ct>0. || slab) path.receiver=false;
     }
-    path.ray=Ray(offset(s.point,transmit ? -s.geometric : s.geometric),d);
+    path.ray=Ray(offset(s,transmit ? -s.geometric : s.geometric),d);
 }
 
 // A lamp can scale its diffuse and specular light. Give each lobe its own share.
@@ -195,7 +195,7 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n) {
             Net probe=Net(n.seed+0x7ebf5b1du,n.index);
             float b=draw(probe,1u);
             vec3 d=basis(s.geometric)*vec3(disk(draw(probe,0u),b),sqrt(1.-b));
-            if (traceRay(Ray(offset(s.point,s.geometric),d),2u,0.,cam.contactRange,0u,true).id!=none)
+            if (traceRay(Ray(offset(s,s.geometric),d),2u,0.,cam.contactRange,0u,true).id!=none)
                 l.kd*=1.-cam.contactLoss;
         }
         // If the last direct estimate competes with BSDF sampling,
@@ -235,7 +235,7 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n) {
         p.spread=max(p.spread,.32*br);
         float fg=cam.tuning.w;
         if (fg>0.) minAlpha=max(minAlpha,saturate(br*(fg/(fg+1.))));
-        p.ray=Ray(offset(s.point,back ? -s.geometric : s.geometric),d);
+        p.ray=Ray(offset(s,back ? -s.geometric : s.geometric),d);
     }
     if (split)
         result.diff=clamp(result.diff+(result.light-before)*diffPart,vec3(0),max(result.light,vec3(0)));

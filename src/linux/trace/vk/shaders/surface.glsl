@@ -35,7 +35,9 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster) {
     // Interpolate in mesh space. Along the ray, rounding grows with distance
     // and can put the point behind its own surface.
     vec3 local=(1.-h.uv.x-h.uv.y)*a.a.xyz+h.uv.x*b.a.xyz+h.uv.y*c.a.xyz;
-    Surface s=Surface(f,f,m.offset.xyz+tr*local,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,m.emit.w,1.,width,front);
+    vec3 span=max(abs(a.a.xyz),max(abs(b.a.xyz),abs(c.a.xyz)));
+    Surface s=Surface(f,f,m.offset.xyz+tr*local,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,m.emit.w,1.,width,front,
+                      dot(abs(g),mat3(abs(tr[0]),abs(tr[1]),abs(tr[2]))*span)/524288.);
     vec2 paint=vec2(0);
     if (hasPaint && (m.mask&0x40000000u)!=0u) {
         uvec3 p=ix+(m.mask&0x1fffffffu);
