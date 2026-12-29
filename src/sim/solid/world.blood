@@ -5,7 +5,7 @@
 /// checkpoint codec.
 ///
 /// All quantities use SI units in right-handed Y-up space (m, kg, s, N, Pa,
-/// rad). Every frame is deterministic in `f64`; `step`, `set_mesh_collider`,
+/// rad). Every frame is deterministic in `f64`; `step`, `set_collider`, `set_mesh_collider`,
 /// `pin_box`, and `write_mesh` perform zero heap allocations once warm.
 namespace bloodshot
 
@@ -333,10 +333,26 @@ pub fn SolidWorld.push_collider(mut w: SolidWorld, collider: XpbdCollider) -> u3
     fcmsim_push_collider(mut w.sim, move col)?
 }
 
+/// Replace the analytic collider at slot `id` (for example, updated pose or
+/// velocity between steps). Applies the same validation as `push_collider`:
+/// returns `false` and leaves the existing collider untouched on an
+/// out-of-range `id`, unsupported `Box` or `Cylinder` shape, or non-finite /
+/// degenerate parameter. Zero heap allocations on valid updates.
+pub fn SolidWorld.set_collider(mut w: SolidWorld, id: u32, collider: XpbdCollider) -> bool {
+    let idx = id.to_u64()
+    if idx >= w.sim.colliders.len() { return false }
+    let col = SolidWorld.convert_collider(collider) catch { Error { .. } => return false }
+    w.sim.colliders[idx] = move col
+    true
+}
+
 /// Append a static or deforming kinematic triangle-mesh collider and return its
 /// slot ID. For `AvbdMeshSide.Closed`, pass a welded, outward-oriented closed
 /// mesh so angle-weighted pseudonormals are exact; vertices are never welded
-/// internally so `set_mesh_collider` matches `mesh.positions` 1-to-1.
+/// internally so `set_mesh_collider` matches `mesh.positions` 1-to-1. For
+/// `AvbdMeshSide.TwoSided`, `spec.margin` must be strictly `> 0.0` (fails with
+/// `ErrorKind.InvalidInput` otherwise) because embedded surface vertices carry
+/// no intrinsic thickness and `.TwoSided` queries unsigned distance.
 pub fn SolidWorld.push_mesh_collider(
     mut w: SolidWorld,
     mesh: Mesh3D,

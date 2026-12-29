@@ -34,6 +34,7 @@ float rate_at(Grid a,Grid b,float3 p,float blend) {
 float vent_trail(constant FireBox &s,float3 uv,float elapsed) {
     float3 p=s.lo.xyz+uv*s.span.xyz-s.tip.xyz;
     float speed=length(s.jet.xz),rise=s.jet.y,tau=s.clock.w;
+    if (rise<=0.f || speed<=1e-6f) return 0;
     float2 axis=s.jet.xz/speed;
     float2 q=float2(dot(p.xz,axis),p.y);
     float lateral=dot(p.xz,float2(-axis.y,axis.x));
@@ -106,7 +107,7 @@ float ash_trail(constant FireBox &s,float3 uv) {
     float3 p=s.lo.xyz+uv*s.span.xyz-s.tip.xyz;
     float h=s.chemistry.x;
     float z=p.y/h;
-    if (z<=0 || z>=1) return 0;
+    if (z<=0 || z>=1 || s.jet.y<=0.f) return 0;
     float travel=z*(1+.33f*z)*h/s.jet.y;
     float born=(elapsed-travel)/trail.y;
     if (born<=0 || born>=1) return 0;
@@ -297,14 +298,41 @@ kernel void cluster_fire(constant FireBox &s [[buffer(0)]],device CoalLight *lig
     float3 power=sum[0].xyz*(dx.x*dx.y*dx.z*emScale);
     lights[id]=CoalLight{float4(xyz,5.6f*dot(dx,dx)),float4(power,dot(power,float3(1)))};
 }
+// Deterministic single-threadgroup chunked inclusive prefix scan (0 extra buffers).
+// Each thread reduces and writes a disjoint contiguous block; scanning the <= 256
+// block totals in order keeps sums[k+1] == sums[k] + localSum_k and avoids
+// cross-chunk 1-ULP inversions while improving accuracy over a serial scan.
 kernel void prefix_fire(constant FireBox &s [[buffer(0)]],device CoalLight *lights [[buffer(1)]],
-                        uint i [[thread_position_in_grid]]) {
-    if (i) return;
+                        uint tid [[thread_index_in_threadgroup]],uint tg [[threads_per_threadgroup]]) {
     uint3 n=uint3(s.grid.xyz)/4;
-    float acc=0;
-    for (uint j=0;j<n.x*n.y*n.z;++j) {
-        acc+=lights[j].power.w;
-        lights[j].power.w=acc;
+    uint total=n.x*n.y*n.z;
+    if (total==0u) return;
+    constexpr uint kMax=256u;
+    threadgroup float sums[kMax+1u];
+    uint tcount=min(tg,kMax);
+    uint chunk=(total+tcount-1u)/tcount;
+    uint lo=min(tid*chunk,total), hi=min(lo+chunk,total);
+    float localSum=0.f;
+    for (uint j=lo;j<hi;++j) {
+        float w=lights[j].power.w;
+        localSum+=(w>0.f) ? w : 0.f;
+    }
+    if (tid<tcount) sums[tid]=localSum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid==0u) {
+        float acc=0.f;
+        for (uint k=0u;k<tcount;++k) { float v=sums[k]; sums[k]=acc; acc+=v; }
+        sums[tcount]=acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lo>=hi) return;
+    float base=sums[tid], nextBase=sums[tid+1u], run=0.f, prev=base;
+    for (uint j=lo;j<hi;++j) {
+        float w=lights[j].power.w;
+        run+=(w>0.f) ? w : 0.f;
+        float v=clamp(base+run,prev,nextBase);
+        lights[j].power.w=v;
+        prev=v;
     }
 }
 // Collapse by position, not rank in the CDF. With only a few quantiles

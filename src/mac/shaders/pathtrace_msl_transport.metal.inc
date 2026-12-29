@@ -103,10 +103,10 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         // While a path has only crossed the faces of open-air volumes the eye still looks straight on:
         // `depth==airCrossings`, with `aired` metres of that line behind the ray.
         uint heteroScatters=0, airCrossings=0;
-        float aired=0;
+        float aired=0, volTr=1.f; float4 eyeVol=float4(0.f);
 #else
         uint airCrossings=0;
-        float aired=0;
+        float aired=0, volTr=1.f; float4 eyeVol=float4(0.f);
 #endif
         uint bseed=seed+br*0x9e3779b9u;
 #if BS_SURFACE_ONLY
@@ -205,15 +205,19 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
 #endif
                 (write_volume && primary && !surfDepth) ? &eye.volume : nullptr,
                 write_primary && primary && !surfDepth ? &eyeRay.transmission : nullptr,
-                (has_local_light && extra.fog0.x>0.f) ? &extra : nullptr,hazy ? aired : fogDist,fogOp,env,cdf);
+                (has_local_light && extra.fog0.x>0.f) ? &extra : nullptr,hazy ? aired : fogDist,fogOp,env,cdf,
+                (has_thermal && primary && !surfDepth) ? &volTr : nullptr);
             if (write_light_groups) lg_add(lg,0u,(result.glossy+glint)-prevPane);
             if (!wasRefl && reflectedPane) { last_gloss=float3(1.f); guideChain=false; }
 #if !BS_SURFACE_ONLY
             if (has_panes && has_null_medium_tlas) resolve_null_medium_hit(scene,objects,order,vertices,indices,bank,r,mask,time,hit);
 #endif
-            if (primary && !surfDepth && volHit.w > 0.0f && hit.instance_id == ~0u) {
-                guide.normal = volHit.xyz;
-                guide.depth = aired + volHit.w;
+            if (primary && !surfDepth) {
+                if (volHit.w > 0.0f && eyeVol.w == 0.0f) eyeVol = float4(volHit.xyz, aired + volHit.w);
+                if (hit.instance_id == ~0u) {
+                    if (has_thermal && volTr < 1.0f) blend_plume_guide(guide, eyeVol, volTr, -r.direction);
+                    else if (volHit.w > 0.0f) { guide.normal = volHit.xyz; guide.depth = aired + volHit.w; }
+                }
             }
         }
 #if !BS_SURFACE_ONLY
@@ -472,6 +476,9 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 }
                 flux=screen ? screen_flux(o,hit,vertices,indices,bank,r.direction,width+spread*hit.distance,time) :
                               emitted(o,pos,-r.direction,bank,spread);
+#if SPECIALIZE
+                if (sphereHit) flux*=sphere_tint(scene.spheres,hit.primitive_id);
+#endif
             }
             float ss=lamp_specular_scale(o);
             float ds=lamp_diffuse_scale(o);
@@ -481,7 +488,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 if (surfDepth==1u && primary) dp=(diffuse_part*ds)/max(diffuse_part*ds+(1.f-diffuse_part)*ss,1e-10f);
             }
             add_light_g(result,lg,object_light_group(o),weight*flux*balance,dp);
-            if (!surfDepth) guide.depth=aired+hit.distance;
+            if (!surfDepth) { guide.depth=aired+hit.distance; if (has_thermal && primary && volTr<1.f) blend_plume_guide(guide,eyeVol,volTr,-r.direction); }
             break;
         }
         if (terminal) break;
@@ -521,7 +528,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         }
 #endif
         bool subject=!surfDepth || (eyeChain && o.finish.w!=-6);
-        if (o.pbr.y>0 || (has_thermal && o.closeX.w==4)) {
+        if (o.pbr.y>0 || (has_thermal && o.closeX.w==4) || (has_glass && o.finish.w==0 && o.medium.w>1 && o.media.w>0 && any(o.emit.rgb>0))) {
             // A visible emissive texel is deterministic, even when the
             // illumination of the supporting surface is very noisy.
             if (subject && studio_mis && protect) glint+=weight*surf.emission;
@@ -675,9 +682,10 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             guide.instance=hit.instance_id;
             guide.metal=surf.metallic;
             if (clear) guide.specular=shell_reflectance(o,saturate(dot(v,n)),normal_R(effIor));
+            if (has_thermal && primary && volTr < 1.0f) blend_plume_guide(guide, eyeVol, volTr, -r.direction);
         }
         if (!smoothCover) guideChain=false;
-        if (!surfDepth && has_fiber && surf.strand.y!=0 && spatial_filter(cam) && !temporal_filter(cam))
+        if (!surfDepth && has_fiber && surf.strand.y!=0 && spatial_filter(cam) && !temporal_filter(cam) && (!has_thermal || volTr>=0.5f))
             guide.normal=fiber_guide_normal(cam,time,r.direction,surf.frame.b);
         if (!surfDepth && o.finish.w==0 && o.lamp.x>0) {
             float3 plate=o.cone.xyz;

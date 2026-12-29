@@ -195,6 +195,7 @@ static inline __attribute__((always_inline)) V path(
         if (eye && !depth && mask==Primary) eye->transmittance*=ct;
       }
       V flux=pt_emitted(w,o,r.o+h.t*r.d,-r.d);
+      if (pt_is_sphere_hit(w,h.id)) flux*=pt_sphere_tint(w->spheres,h.tri);
       float ss=pt_lamp_specular_scale(m),ds=pt_lamp_diffuse_scale(m);
       if (ss<1.f || ds<1.f) flux*=rgb(ds)+(ss-ds)*last_gloss;
       V emitted=weight*flux*ratio;
@@ -219,7 +220,7 @@ static inline __attribute__((always_inline)) V path(
       inside=pt_medium_step(w->objects,&media,(int32_t)h.id,hit_prio,s.front);
       if (pdf>0.f) last_dist+=h.t;
       if (thin_cross<16u) { ++thin_cross; ++limit; }
-      r=(Ray){offset(s.p,-s.geometric),r.d};
+      r=(Ray){pt_offset(&s,-s.geometric),r.d};
       continue;
     }
     if (!solid && m->medium.w<=1 && s.strand.y==0) {
@@ -236,7 +237,7 @@ static inline __attribute__((always_inline)) V path(
         s.coat_frame.y=dot(cb,s.coat_frame.y)<0 ? -cb : cb;
       } else s.coat_frame=s.frame;
     }
-    if (m->pbr.y || o->canopy) {
+    if (m->pbr.y || o->canopy || (solid && m->finish.w==0 && m->media.w>0 && peak(m->emit.xyz)>0)) {
       V em=s.emission;
       float ss=1.f,ds=1.f;
       if (m->finish.w==-3) {
@@ -336,7 +337,7 @@ static inline __attribute__((always_inline)) V path(
       float radius=draw(probe,1);
       V2 d=disk(draw(probe,0),radius);
       V dir=mul(basis(s.geometric),v3(d.x,d.y,sqrtf(1-radius)));
-      Ray contact={offset(s.p,s.geometric),dir};
+      Ray contact={pt_offset(&s,s.geometric),dir};
       if (found(pt_hit(w,contact,time,Shadow,0,w->contact_range))) l.kd*=1-w->contact_loss;
     }
     if ((m->close_z.w>0 || peak(m->media.xyz)>0) && s.front) {
@@ -382,7 +383,7 @@ static inline __attribute__((always_inline)) V path(
       float p=lo(.95f,hi(water,.56f*s.water));
       if (residual<p) {
         weight*=water/p;
-        r=(Ray){offset(s.p,s.geometric),reflect(r.d,water_n)};
+        r=(Ray){pt_offset(&s,s.geometric),reflect(r.d,water_n)};
         last_gloss=rgb(1);
         pdf=0;
         continue;
@@ -401,7 +402,7 @@ static inline __attribute__((always_inline)) V path(
     pdf=f.pdf; last_dist=0.f;
     if (!(pdf>1.e-9f)) break;
     if (w->light_tree) {
-      last_lt_pos=l.fiber ? s.p : offset(s.p,s.geometric);
+      last_lt_pos=l.fiber ? s.p : pt_offset(&s,s.geometric);
       last_lt_n=pt_light_tree_normal(&l);
     }
     if (probe_w>0.f) f.diffuse*=1.f-probe_w;
@@ -426,7 +427,7 @@ static inline __attribute__((always_inline)) V path(
     if (l.fiber) {
       r=(Ray){pt_fiber_origin(&s,d),d};
       start=pt_fiber_exit(w,&s,m,r,time,FLT_MAX,mask);
-    } else r=(Ray){offset(s.p,back ? -s.geometric : s.geometric),d};
+    } else r=(Ray){pt_offset(&s,back ? -s.geometric : s.geometric),d};
   }
   }
   if (split) {

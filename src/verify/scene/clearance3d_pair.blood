@@ -433,6 +433,7 @@ priv fn ClearancePairState.visit_leaf_pair(
 /// A point strictly inside both closed meshes witnesses a penetration of at least `min(-sa, -sb)`,
 /// catching coincident identical meshes and deep interior overlap centers.
 priv fn ClearancePairState.probe_overlap_center(mut st: ClearancePairState, bvh_a: TriBvh3D, bvh_b: TriBvh3D) {
+    if !bvh_a.closed || !bvh_b.closed { return }
     let ra = bvh_a.nodes[0]
     let rb = bvh_b.nodes[0]
     let mnx = cl_max_f32(ra.min_x, rb.min_x)
@@ -525,6 +526,7 @@ priv fn ClearancePairState.probe_coincident_from(
             let last = first + node.count.to_u64()
             for i in first..last {
                 let ti = src.tri_order[i]
+                if src.closed_tri.len() > 0 && !src.closed_tri[ti.to_u64()] { continue }
                 let tri = triangle_of_bvh(src, ti.to_u64())
                 let c = v3(
                     (tri.a.x + tri.b.x + tri.c.x) * inv3,
@@ -552,6 +554,7 @@ priv fn ClearancePairState.probe_coincident_from(
 }
 
 priv fn ClearancePairState.probe_coincident_interior(mut st: ClearancePairState, bvh_a: TriBvh3D, bvh_b: TriBvh3D) {
+    if !bvh_a.closed || !bvh_b.closed { return }
     let ra = bvh_a.nodes[0]
     let rb = bvh_b.nodes[0]
     let mnx = cl_max_f32(ra.min_x, rb.min_x)
