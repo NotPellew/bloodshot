@@ -219,7 +219,7 @@ source target/win/env.sh
 
 | Value | Behavior |
 | --- | --- |
-| `auto` (default) | Try direct Vulkan on an integrated or discrete GPU, then hardware wgpu, then CPU. A CPU fallback prints one warning per process. |
+| `auto` (default) | Try direct Vulkan on an integrated or discrete GPU, then hardware wgpu, then CPU. By default, a CPU fallback prints one warning per process. |
 | `vulkan` | Require direct Vulkan ray queries. Allow a software ICD such as lavapipe. Report an error if the driver or scene is unsupported. |
 | `wgpu` | Require the existing wgpu compute tracer, including software adapters. |
 | `cpu` | Use the CPU reference tracer. |
@@ -239,7 +239,8 @@ within the shutter, changing instance transforms between frames, visibility and 
 clearcoat, diffuse transmission and emission. It supports filtered material maps, area lights, spherical or
 point sources, spotlights, directional disks, HDR environments, depth of
 field, analytic height fog, contact shadows, spatial denoising and
-`BLOODSHOT_AOV_DIR`. Each rendering thread retains mesh acceleration structures
+the default guide and light passes of `BLOODSHOT_AOV_DIR`; media, matte and
+light-group passes are unsupported. Each rendering thread retains mesh acceleration structures
 and rebuilds the instance hierarchy per frame. The compute shader samples
 lights by power and area and combines light and material samples using
 multiple importance sampling. Shader execution reordering stays off.

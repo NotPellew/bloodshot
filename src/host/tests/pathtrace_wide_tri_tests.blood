@@ -167,8 +167,8 @@ test "bloodshot.gpu: a wide strip that a light ignores does not count as its own
     }
 }
 
-// The floor lies along an axis. On a tilted one this wide, every tracer starts
-// its rays about 0.0002 up (pt_offset) and misses what lies closer.
+// The floor lies along an axis. Turned by 45 degrees, it loses the shadow of a
+// sheet 0.0001 above it on CPU, wgpu and Vulkan alike, and keeps it at 0.0003.
 test "bloodshot.gpu: a sheet just above a wide floor still shadows it" {
     provide { Host } {
         let g = Geometry3D {}
