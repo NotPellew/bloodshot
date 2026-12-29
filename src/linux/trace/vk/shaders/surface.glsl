@@ -44,7 +44,9 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster) {
         uvec3 p=ix+(m.mask&0x1fffffffu);
         Vertex x=vertices[p.x],y=vertices[p.y],z=vertices[p.z];
         s.base*=x.a.xyz+(y.a.xyz-x.a.xyz)*h.uv.x+(z.a.xyz-x.a.xyz)*h.uv.y;
-        paint=x.b.zw+(y.b.zw-x.b.zw)*h.uv.x+(z.b.zw-x.b.zw)*h.uv.y;
+        // From 2 up, the last word holds vertex alpha instead of a metallic delta.
+        vec2 dx=vec2(x.b.z,x.b.w<2. ? x.b.w : 0.),dy=vec2(y.b.z,y.b.w<2. ? y.b.w : 0.),dz=vec2(z.b.z,z.b.w<2. ? z.b.w : 0.);
+        paint=dx+(dy-dx)*h.uv.x+(dz-dx)*h.uv.y;
     }
     float variance=0.,coatVar=0.;
     if (hasMaps) {

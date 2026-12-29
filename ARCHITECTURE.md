@@ -143,9 +143,16 @@ Encoder                                   AVAssetWriter (H.264, HEVC, ProRes 444
 - **Deep float canvas.** `CanvasSpec.deep` (`canvas_film_mac.m`, enabled for JSON projects and
   opt-in for films) keeps linear RGBA16F through layers, groups, adjustments, `MacroLens`, the
   shutter, and `CinemaGrade`, then rounds once with sub-code noise into `BsOutput`: 10-bit 4:2:0
-  (HEVC), 8-bit 4:2:0 (H.264), 16-bit 4:4:4:4 (ProRes), or BGRA8 (previews, FFmpeg); `--still`,
-  single-view `--stills`, and full-frame `1x` `--crop` write 16-bit straight-alpha sRGB RGBA PNGs
-  (failing closed on readback error).
+  (HEVC), 8-bit 4:2:0 (H.264), 16-bit 4:4:4:4 (ProRes), 16-bit full-range Rec.709 RGB48
+  (`BS_OUT_RGB48` via `film_rgb48` for `.rgb16.mov`, plus 10-bit HEVC and AV1 FFmpeg capture
+  converted via built-in `scale` with FFmpeg 8.1+ `flags=unstable` to `yuv444p16le` then
+  `yuv420p10le`, no `zscale`/`libzimg`), or BGRA8
+  (previews, 8-bit FFmpeg); `--still`, single-view `--stills`, and full-frame `1x` `--crop` write
+  16-bit straight-alpha sRGB RGBA PNGs (failing closed on readback error). On macOS, `>8`-bit
+  VideoToolbox tracks and lossless PNG-in-MOV tracks decode as 16-bit `64RGBALE` during deep frames
+  and linearize on the GPU into premultiplied `RGBA16Float` plates (applying the exact Rec.709
+  inverse OETF `film_from_709` for `ITU_R_709_2`-tagged plates), bypassing the 8-bit UI target for
+  solo video plates.
 - **Linear light and fast paths.** Beams, layer blurs, bokeh, shutter, and bloom add in linear
   light before sRGB encoding. A frame with no stamp, layer, lens, or grade is one copy;
   `CinemaGrade.none()` skips the pass; a pre-comp layer with no visible ink is never flushed.
@@ -290,16 +297,30 @@ Encoder                                   AVAssetWriter (H.264, HEVC, ProRes 444
   `src/host/viewer/viewer_glb.blood` reads `.glb`/`.gltf` and confines external files to the
   `.gltf` parent directory). Import reads `TEXCOORD_0` (with `KHR_texture_transform`),
   `alphaMode` `OPAQUE`/`MASK`/`BLEND` (extracting `baseColorTexture.a` and packed PNG
-  `clearcoatRoughnessTexture.g` into cached linear `R16Unorm` maps), `transmission_roughness`
-  (from `roughnessFactor` when `transmissionFactor > 0`), and `KHR_materials_dispersion`
-  (`abbe = 20 / d`). `COLOR_0`
+  `clearcoatRoughnessTexture.g` into cached linear `R16Unorm` maps, plus uniform and varying
+  `VEC4` `COLOR_0.a` vertex alpha), `transmission_roughness` (from `roughnessFactor` and
+  `metallicRoughnessTexture.g` when `transmissionFactor > 0`), `KHR_materials_ior` (including
+  `ior == 0.0` -> `base_ior = 1.0, specular_weight = 0.0`), `KHR_materials_dispersion`
+  (`abbe = 20 / d`), volumetric `KHR_materials_scatter`, `KHR_materials_unlit` (mapped to
+  `emission`/`emissive_map`; `COLOR_0` RGB still multiplies albedo only), and six `KHR_materials_*`
+  extension textures on `MaterialMasks3D` (`clearcoatTexture`, `transmissionTexture`,
+  `specularTexture`, `specularColorTexture`, `sheenColorTexture`, `sheenRoughnessTexture`).
+  `glb_export.blood` / `glb_export_mat.blood` export `occlusionTexture`,
+  `clearcoatRoughnessTexture`, `clearcoatNormalTexture.scale`, `KHR_materials_specular`,
+  `KHR_materials_sheen`, `KHR_materials_dispersion`, `KHR_materials_scatter` (with full
+  `sigma_t = sigma_a + sigma_s` in `KHR_materials_volume` for solid transmissive `sigma_s > 0`),
+  `base_ior == 1.0`, `alpha_map`/`alphaMode`/`alphaCutoff` (folding `1×1` raw alpha into
+  `baseColorFactor[3]` when `albedo_map` is unbound or opaque; repacking requires raw or PNG
+  maps, so a JPEG `albedo_map` with a non-`1×1` `alpha_map` returns `ErrorKind.Io`), and `COLOR_0`
+  `VEC4` vertex alpha. `COLOR_0`
   is a linear tint; optional `_GENERATED` is float `VEC3` (defaults to `POSITION`). G/B multiply
   roughness/metalness; normal scale adjusts XY for UV conversion. `painted_mesh` and
   `painted_shutter_mesh` attach per-vertex `Paint3D` (linear `tint` + rest-domain 3D `source`;
   use `Paint3D.srgb` to decode before interpolation). `Geometry3D.hdr` loads equirectangular
   Radiance maps. Glass must be a closed outward-normal solid with air between distinct shells.
   A linear stamp can supply the primary backdrop while indirect misses still see the dome;
-  `terrain` interpolates reflectance from vertex U and `star` samples a spherical emitter.
+  `terrain` interpolates reflectance from vertex U and `star` samples a spherical emitter (NEE
+  steps through transparent and passable occluders on MetalRT, Linux/Windows CPU, and WGSL).
 - **Daylight metering.** `./scripts/bloodshot daylight noon.hdr` (backed by `Geometry3D.daylight`)
   splits original RGBE data by solid angle before half-float upload can clip the sun, returning
   sky `fill`, optional finite sun (`sun.toward`, `beam` irradiance; penumbra radius at 1 m is

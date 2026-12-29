@@ -136,13 +136,20 @@ static bool add_exclude_box(BsAetherUni *u,const BsObject *o,char *err,size_t ca
 // Fine shutter texture alone costs 128 B per simulation cell. Budget both
 // states, scratch, maps, multigrid levels and possible seek checkpoints
 // before allocating any one of them. The longest edge rounds up to four.
-static uint64_t plume_vram_bytes(simd_float3 grid,unsigned flags,unsigned anchors) {
+static inline bool bs_plume_wants_ae36(unsigned sflags,unsigned rmode,bool coupled,float curlDetail) {
+    const unsigned need36=BsPlumeFlowMap|BsPlumeWorleyCauli|BsPlumeScaleInvariant;
+    return !coupled && !(sflags&BsPlumeImpact) && rmode==2u && (sflags&need36)==need36 && curlDetail>0.55f;
+}
+
+static uint64_t plume_vram_bytes(simd_float3 grid,unsigned flags,unsigned anchors,bool retainAe36) {
     uint64_t count=(uint64_t)grid.x*(uint64_t)grid.y*(uint64_t)grid.z;
     bool checkpoints=!(flags&BsPlumeCoupled) || simd_reduce_max(grid)<=176.f;
     uint64_t perCell=((flags&BsPlumeFlowMap) || !checkpoints) ? 576u : (420u+anchors*48u);
     // Refined pair 128 B, shape + skin + receivers 40 B, majorants,
     // four directional orders, fluence and multigrid scratch.
     if ((flags&BsPlumeImpact) && !(flags&(BsPlumeFlowMap|BsPlumeScaleInvariant))) perCell=304u;
+    // Multi-plume ae36 retains up to four coarse RGBA16F rest maps (32 B/cell).
+    if (retainAe36) perCell+=32u;
     return (count>UINT64_MAX/perCell) ? UINT64_MAX : count*perCell;
 }
 
@@ -210,11 +217,14 @@ static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *ob
             // A negative area identifies an ideal point and carries
             // its squared falloff radius instead of an aperture.
             bool point=o->finish.w==BS_DRAW_POINT_LIGHT,cone=point || o->finish.w==BS_DRAW_SPOT;
+            bool oneSided=o->finish.w==BS_DRAW_STUDIO_LIGHT && o->cone.x>0;
             BsFireLight src={
                 // Floor point-light softening2 to a normal float so 0, -0, or FTZ subnormals
                 // never negate to -0.0f and hit the center.w == 0 end-of-list sentinel.
                 .center=simd_make_float4(o->origin.xyz,point ? -fmaxf(o->cone.z,1e-12f) : o->nx.w),
-                .axis=simd_make_float4(o->z.xyz,cone ? o->cone.y : -1),
+                // axis.w = -2 marks a one-sided studio panel (area > 0) within the 48-byte
+                // BsFireLight ABI, avoiding smoothstep(0, 0, mu) and point-light collisions.
+                .axis=simd_make_float4(o->z.xyz,cone ? o->cone.y : (oneSided ? -2.f : -1.f)),
                 .flux=simd_make_float4(o->emit.xyz*o->lamp.x,cone ? o->cone.x : -1)
             };
             simd_float3 cl=simd_clamp(o->origin.xyz,box->lo.xyz,box->lo.xyz+box->span.xyz);
@@ -387,6 +397,11 @@ static bool validate_plume(const BsObject *source,const BsAetherUni *fields,bool
     float chemi=source->surface.z;
     if (!isfinite(chemi) || chemi<0.f) {
         bs_err_set(err,cap,"Scene3D plume chemiluminescence must be finite and >= 0");
+        return false;
+    }
+    float visc=source->surface.w;
+    if (!isfinite(visc) || visc<0.f) {
+        bs_err_set(err,cap,"Scene3D plume viscosity must be finite and >= 0");
         return false;
     }
     if (!isfinite(dropletUm) || (dropletUm!=0.f && (dropletUm<2.f || dropletUm>200.f))) {

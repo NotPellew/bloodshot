@@ -31,6 +31,12 @@ bool covered(uint id,uint tri,vec2 q,Ray r) {
     st+=(vertices[ix.y].b.zw-st)*q.x+(vertices[ix.z].b.zw-st)*q.y;
     vec2 uv=st*vec2(1,-1)*m.maps.w+vec2(0,1);
     float alpha=textureMap(bindingId,false,uv,0.).r;
+    if (hasPaint && (m.mask&0x40000000u)!=0u) {
+        uvec3 p=ix+(m.mask&0x1fffffffu);
+        vec3 a=vec3(vertices[p.x].b.w,vertices[p.y].b.w,vertices[p.z].b.w);
+        a=mix(vec3(1),a-2.,greaterThanEqual(a,vec3(2)));
+        alpha*=clamp(a.x+q.x*(a.y-a.x)+q.y*(a.z-a.x),0.,1.);
+    }
     if (m.optic.w>0.) return alpha>=m.optic.w;
     // Independent layers, invariant to traversal order. A probe and the
     // continuation of the same reflected ray must see the same coverage.

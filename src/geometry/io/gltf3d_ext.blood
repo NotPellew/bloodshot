@@ -47,7 +47,8 @@ priv fn supports_gltf_extension(name: str) -> bool {
         | "KHR_materials_sheen"
         | "KHR_materials_volume"
         | "KHR_materials_dispersion"
-        | "KHR_materials_scatter" => true
+        | "KHR_materials_scatter"
+        | "KHR_materials_unlit" => true
         _ => false
     }
 }
@@ -174,32 +175,121 @@ priv fn reject_required_texture(
     }
 }
 
-/// Rejects texture-mapped fields of `KHR_materials_*` extensions that `Material3D`
-/// cannot represent whenever the extension is listed in `extensionsRequired` (spec §3.10).
-/// Optional `extensionsUsed`-only occurrences continue to fall back to scalar factors.
+priv fn is_unlit_material(m: GlbMaterial) -> bool fails { Error } {
+    let .Some(ext) = m.extensions else { return false }
+    let .Some(raw) = ext.KHR_materials_unlit else { return false }
+    if !(raw is std.json.Value.Object { .. }) {
+        fail err(ErrorKind.Io, "glTF: KHR_materials_unlit must be a JSON object")
+    }
+    true
+}
+
+/// Builds an unlit `Material3D` for `KHR_materials_unlit`: maps
+/// `pbrMetallicRoughness.baseColorFactor.rgb` (default `(1, 1, 1)`) and
+/// `baseColorTexture` onto `emission` / `emissive_map` (leaving `albedo_map`
+/// unbound), zeroes diffuse/specular/Fresnel response, preserves alpha coverage,
+/// and ignores PBR-only inputs and shading extensions.
+priv fn resolve_unlit_material(
+    doc: GlbRoot, bin: [u8], files: [GltfFile], bufs: GltfBuffers,
+    spec: GlbFinishSpec, mut staging: Geometry3D, mut cache: GlbMapCache,
+) -> Material3D fails { Error } {
+    let m = doc.materials[spec.material]
+    let alpha_mode = parse_alpha_mode(m.alphaMode, m.alphaCutoff)?
+    let emission = v3(1.0, 1.0, 1.0)
+    let base_alpha = 1.0f32
+    let color: Option<GlbTextureInfo> = .None
+    if m.pbrMetallicRoughness is .Some(pbr) {
+        color = pbr.baseColorTexture.clone()
+        if pbr.baseColorFactor is .Some(rgb) {
+            emission = glb_rgb(rgb, 4)?
+            base_alpha = rgb[3]
+        }
+    }
+    if !spec.has_uv && color is .Some(_) {
+        fail err(ErrorKind.Io, "glTF: textured primitive has no TEXCOORD_0")
+    }
+    let emissive_map = glb_map(doc, bin, files, bufs, color, mut staging, mut cache)?
+    let color_src: Option<u64> = if color is .Some(ref) { .Some(doc.textures[ref.index].source) } else { .None }
+    let alpha_spec = GlbAlphaSpec {
+        mode: alpha_mode, cutoff: m.alphaCutoff, base_alpha,
+        vertex_alpha: spec.vertex_alpha, albedo_map: emissive_map, source: color_src,
+    }
+    let (alpha_map, alpha_cutoff) = resolve_alpha_coverage(doc, bin, files, bufs, alpha_spec, mut staging, mut cache)?
+    Material3D {
+        albedo: v3(0.0, 0.0, 0.0), roughness: 1.0, metallic: 0.0,
+        emission, emissive_map, alpha_map, alpha_cutoff,
+        base_ior: 1.0, specular_weight: 0.0, ior: 0.0, transmission: 0.0,
+    }
+}
+
+/// Validates `KHR_materials_unlit` object shape on every material, and rejects
+/// texture-mapped fields of `KHR_materials_*` extensions that `Material3D` and
+/// `MaterialMasks3D` cannot represent whenever the extension is listed in
+/// `extensionsRequired` (spec §3.10). Optional `extensionsUsed`-only occurrences
+/// continue to fall back to scalar factors.
 priv fn validate_required_material_extensions(required: [str], materials: [GlbMaterial]) fails { Error } {
-    if required.len() == 0 { return }
     for m in materials {
+        if is_unlit_material(m)? || required.len() == 0 { continue }
         let .Some(ext) = m.extensions else { continue }
-        if ext.KHR_materials_transmission is .Some(x) {
-            reject_required_texture(required, "KHR_materials_transmission", "transmissionTexture", x.transmissionTexture)?
-        }
-        if ext.KHR_materials_clearcoat is .Some(x) {
-            reject_required_texture(required, "KHR_materials_clearcoat", "clearcoatTexture", x.clearcoatTexture)?
-        }
-        if ext.KHR_materials_specular is .Some(x) {
-            reject_required_texture(required, "KHR_materials_specular", "specularTexture", x.specularTexture)?
-            reject_required_texture(required, "KHR_materials_specular", "specularColorTexture", x.specularColorTexture)?
-        }
-        if ext.KHR_materials_sheen is .Some(x) {
-            reject_required_texture(required, "KHR_materials_sheen", "sheenColorTexture", x.sheenColorTexture)?
-            reject_required_texture(required, "KHR_materials_sheen", "sheenRoughnessTexture", x.sheenRoughnessTexture)?
-        }
         if ext.KHR_materials_volume is .Some(x) {
             reject_required_texture(required, "KHR_materials_volume", "thicknessTexture", x.thicknessTexture)?
         }
         reject_required_scatter(required, ext)?
     }
+}
+
+@derive(Copy)
+priv struct GlbMaskSpec {
+    material: u64
+    orm_map: Map3D
+    transmission: f32
+}
+
+priv fn has_extension_mask_texture(ext_opt: Option<GlbExtensions>) -> bool {
+    let .Some(ext) = ext_opt else { return false }
+    if ext.KHR_materials_clearcoat is .Some(x) {
+        if x.clearcoatTexture is .Some(_) { return true }
+    }
+    if ext.KHR_materials_transmission is .Some(x) {
+        if x.transmissionTexture is .Some(_) { return true }
+    }
+    if ext.KHR_materials_specular is .Some(x) {
+        if x.specularTexture is .Some(_) || x.specularColorTexture is .Some(_) { return true }
+    }
+    if ext.KHR_materials_sheen is .Some(x) {
+        if x.sheenColorTexture is .Some(_) || x.sheenRoughnessTexture is .Some(_) { return true }
+    }
+    false
+}
+
+/// Binds the six `KHR_materials_*` extension textures onto `MaterialMasks3D` using
+/// each Khronos spec's channel and transfer function (all multiplying their matching
+/// scalar or color factor), plus `metallicRoughnessTexture.g` onto
+/// `transmission_roughness` when `transmission > 0.0`.
+priv fn resolve_extension_masks(
+    doc: GlbRoot, bin: [u8], files: [GltfFile], bufs: GltfBuffers,
+    spec: GlbMaskSpec, mut staging: Geometry3D, mut cache: GlbMapCache,
+) -> MaterialMasks3D fails { Error } {
+    let masks = MaterialMasks3D {}
+    if spec.transmission > 0.0f32 {
+        masks.transmission_roughness = spec.orm_map.g()
+    }
+    let .Some(ext) = doc.materials[spec.material].extensions else { return masks }
+    if ext.KHR_materials_clearcoat is .Some(x) {
+        masks.clearcoat = glb_map(doc, bin, files, bufs, x.clearcoatTexture, mut staging, mut cache)?.r()
+    }
+    if ext.KHR_materials_transmission is .Some(x) {
+        masks.transmission = glb_map(doc, bin, files, bufs, x.transmissionTexture, mut staging, mut cache)?.r()
+    }
+    if ext.KHR_materials_specular is .Some(x) {
+        masks.specular_weight = glb_map(doc, bin, files, bufs, x.specularTexture, mut staging, mut cache)?.a()
+        masks.specular_tint = glb_map(doc, bin, files, bufs, x.specularColorTexture, mut staging, mut cache)?.rgb()
+    }
+    if ext.KHR_materials_sheen is .Some(x) {
+        masks.fuzz_color = glb_map(doc, bin, files, bufs, x.sheenColorTexture, mut staging, mut cache)?.rgb()
+        masks.fuzz_roughness = glb_map(doc, bin, files, bufs, x.sheenRoughnessTexture, mut staging, mut cache)?.a()
+    }
+    masks
 }
 
 /// Effective `TEXCOORD` set for a `textureInfo`: `KHR_texture_transform.texCoord`
@@ -279,15 +369,30 @@ priv fn material_uv_transform(m: GlbMaterial) -> GlbUvTransform fails { Error } 
     let acc: Option<GlbUvTransform> = .None
     if m.pbrMetallicRoughness is .Some(pbr) {
         acc = merge_uv_transform(acc, pbr.baseColorTexture, false)?
+        if is_unlit_material(m)? { return acc ?? GlbUvTransform {} }
         acc = merge_uv_transform(acc, pbr.metallicRoughnessTexture, false)?
+    } else if is_unlit_material(m)? {
+        return GlbUvTransform {}
     }
     acc = merge_uv_transform(acc, m.normalTexture, true)?
     acc = merge_uv_transform(acc, m.occlusionTexture, false)?
     acc = merge_uv_transform(acc, m.emissiveTexture, false)?
     if m.extensions is .Some(ext) {
         if ext.KHR_materials_clearcoat is .Some(coat) {
+            acc = merge_uv_transform(acc, coat.clearcoatTexture, false)?
             acc = merge_uv_transform(acc, coat.clearcoatRoughnessTexture, false)?
             acc = merge_uv_transform(acc, coat.clearcoatNormalTexture, true)?
+        }
+        if ext.KHR_materials_transmission is .Some(tr) {
+            acc = merge_uv_transform(acc, tr.transmissionTexture, false)?
+        }
+        if ext.KHR_materials_specular is .Some(sp) {
+            acc = merge_uv_transform(acc, sp.specularTexture, false)?
+            acc = merge_uv_transform(acc, sp.specularColorTexture, false)?
+        }
+        if ext.KHR_materials_sheen is .Some(sh) {
+            acc = merge_uv_transform(acc, sh.sheenColorTexture, false)?
+            acc = merge_uv_transform(acc, sh.sheenRoughnessTexture, false)?
         }
     }
     acc ?? GlbUvTransform {}
