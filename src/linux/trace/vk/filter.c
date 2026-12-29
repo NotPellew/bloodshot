@@ -78,8 +78,11 @@ static const char *dispatch(Vulkan *v,const Exposure *e,VkPipeline pipeline,unsi
                 VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
   v->fn.CmdBindPipeline(v->cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
   v->fn.CmdBindDescriptorSets(v->cmd,VK_PIPELINE_BIND_POINT_COMPUTE,d->layout,0,1,&d->sets[set],0,NULL);
-  v->fn.CmdPushConstants(v->cmd,d->layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof pass,&pass);
-  v->fn.CmdDispatch(v->cmd,(e->width+7)/8,(e->height+7)/8,1);
+  for (unsigned most=65535*8; pass.origin<e->height; pass.origin+=most) {
+    pass.rows=e->height-pass.origin<most ? e->height-pass.origin : most;
+    v->fn.CmdPushConstants(v->cmd,d->layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof pass,&pass);
+    v->fn.CmdDispatch(v->cmd,(e->width+7)/8,(pass.rows+7)/8,1);
+  }
   if (pass.last) {
     bs_vk_barrier(v,BS_COMPUTE,VK_ACCESS_SHADER_WRITE_BIT,BS_TRANSFER|VK_PIPELINE_STAGE_HOST_BIT,
                   VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_HOST_READ_BIT);
@@ -93,9 +96,9 @@ static const char *dispatch(Vulkan *v,const Exposure *e,VkPipeline pipeline,unsi
 const char *bs_vk_filter(Vulkan *v,const Exposure *e) {
   Denoiser *d=&v->denoiser;
   unsigned passes=e->world->c[BS_CAM_DENOISE_PASSES];
-  BS_CHECK(dispatch(v,e,d->gather,1,(Pass){.rows=e->height}));
+  BS_CHECK(dispatch(v,e,d->gather,1,(Pass){0}));
   for (unsigned i=0;i<passes;i++)
-    BS_CHECK(dispatch(v,e,d->smooth,i%2,(Pass){0,e->height,i,i+1==passes}));
+    BS_CHECK(dispatch(v,e,d->smooth,i%2,(Pass){.index=i,.last=i+1==passes}));
   return NULL;
 }
 

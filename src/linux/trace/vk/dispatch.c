@@ -214,7 +214,7 @@ static const char *expose(Vulkan *v,Exposure *e,uint64_t owner,unsigned bits) {
   if (e->light_only) BS_CHECK(bs_vk_filter(v,e));
   BS_VK(v->fn.WaitForFences(v->device,1,&v->fences[(v->submitted-1)%Ring],1,UINT64_MAX));
   if (getenv("BLOODSHOT_GPU_INFO"))
-    fprintf(stderr,"trace: vulkan %ux%u, %u spp, %u dispatches, %u BLAS built, variant=%u, filter=%s\n",
+    fprintf(stderr,"trace: vulkan %ux%u, %u spp, %u trace dispatches, %u BLAS built, variant=%u, filter=%s\n",
             e->width,e->height,samples,submitted,built,bits,
             e->light_only ? "vulkan" : c[BS_CAM_DENOISE_PASSES] ? "cpu" : "off");
   if (e->light_only) {

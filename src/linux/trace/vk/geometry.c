@@ -158,13 +158,14 @@ static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built
   BS_CHECK(bs_vk_buffer(v,&g->instances,box+sizeof(VkAabbPositionsKHR),BS_INPUT|BS_ADDRESS,true));
   Instance *list=g->instances.host;
   size_t scratch=0;
-  unsigned count=0;
+  unsigned count=0,made=0;
   for (unsigned i=0;i<w->count;i++) {
     const Object *o=w->objects+i;
     if (!o->mask) continue;
     Bottom *m=&g->meshes[o->mesh];
     if (!m->tree.handle) {
-      BS_CHECK(plan(v,&m->tree,builds+*built,triangles(g,m->span),m->span.length/3,&scratch));
+      BS_CHECK(plan(v,&m->tree,builds+made,triangles(g,m->span),m->span.length/3,&scratch));
+      made++;
       (*built)++;
     }
     Instance instance={.instanceCustomIndex=i,.mask=o->mask,.accelerationStructureReference=m->tree.address,
@@ -174,16 +175,16 @@ static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built
       if (!g->box.handle) {
         VkAabbPositionsKHR unit={0,0,0,1,1,1};
         memcpy((char *)g->instances.host+box,&unit,sizeof unit);
-        BS_CHECK(plan(v,&g->box,builds+*built,unit_box(g->instances.address+box),1,&scratch));
-        (*built)++;
+        BS_CHECK(plan(v,&g->box,builds+made,unit_box(g->instances.address+box),1,&scratch));
+        made++;
       }
       if (!m->solo.handle) {
         Instance alone={.mask=255,.accelerationStructureReference=m->tree.address};
         place(&alone,(Pose){{v3(1,0,0),v3(0,1,0),v3(0,0,1)},rgb(0)});
         list[solo+o->mesh]=alone;
-        BS_CHECK(plan(v,&m->solo,builds+*built,
+        BS_CHECK(plan(v,&m->solo,builds+made,
                       instances(g->instances.address+(solo+o->mesh)*sizeof(Instance)),1,&scratch));
-        (*built)++;
+        made++;
       }
       instance.accelerationStructureReference=g->box.address;
       instance.flags=0;
@@ -191,13 +192,13 @@ static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built
     }
     list[count++]=instance;
   }
-  BS_CHECK(plan(v,&g->top,builds+*built,instances(g->instances.address),count,&scratch));
+  BS_CHECK(plan(v,&g->top,builds+made,instances(g->instances.address),count,&scratch));
   // Reuse one aligned scratch range. Each barrier protects both scratch
   // reuse and the read of completed bottom levels by the top-level build.
   size_t align=v->limits.minAccelerationStructureScratchOffsetAlignment;
   BS_CHECK(bs_vk_buffer(v,&g->scratch,scratch+align,BS_STORAGE|BS_ADDRESS,false));
   unsigned triangles=0;
-  for (unsigned i=0;i<=*built;i++) {
+  for (unsigned i=0;i<=made;i++) {
     // Break long cold builds between meshes. The scratch dependency also
     // applies across submissions to this queue.
     if (i && (i%32==0 || triangles>=262144)) {
@@ -210,7 +211,7 @@ static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built
     triangles+=range->primitiveCount;
     b->info.scratchData.deviceAddress=(g->scratch.address+align-1)&~(align-1);
     v->fn.CmdBuildAccelerationStructuresKHR(v->cmd,1,&b->info,&range);
-    if (i<*built) bs_vk_barrier(v,BS_BUILD,BS_AS_READ|BS_AS_WRITE,BS_BUILD,BS_AS_READ|BS_AS_WRITE);
+    if (i<made) bs_vk_barrier(v,BS_BUILD,BS_AS_READ|BS_AS_WRITE,BS_BUILD,BS_AS_READ|BS_AS_WRITE);
   }
   bs_vk_barrier(v,BS_BUILD,BS_AS_WRITE,BS_COMPUTE,BS_AS_READ);
   return NULL;
