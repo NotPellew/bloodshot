@@ -30,7 +30,7 @@ bool covered(uint id,uint tri,vec2 q,Ray r) {
     vec2 st=vertices[ix.x].b.zw;
     st+=(vertices[ix.y].b.zw-st)*q.x+(vertices[ix.z].b.zw-st)*q.y;
     vec2 uv=st*vec2(1,-1)*m.maps.w+vec2(0,1);
-    float alpha=textureMap(bindingId,false,uv,0.).r;
+    float alpha=clamp(textureMap(bindingId,false,uv,0.).r,0.,1.);
     if (hasPaint && (m.mask&0x40000000u)!=0u) {
         uvec3 p=ix+(m.mask&0x1fffffffu);
         vec3 a=vec3(vertices[p.x].b.w,vertices[p.y].b.w,vertices[p.z].b.w);
