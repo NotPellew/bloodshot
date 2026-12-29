@@ -1,11 +1,26 @@
 // TLAS custom index = draw, primitive index = local triangle. Opaque
-// instances stay on the fixed-function path. Only cutouts and a point
-// light with an explicitly excluded housing need candidate inspection.
+// instances stay on the fixed-function path. Cutouts, moving instances and
+// a light's own housing need candidate inspection. So does a false hit.
 uint coverageSeed;
-bool skippedCaster=false; // A shadow ray stepped through an ignored casing.
+bool skippedCaster=false; // A shadow ray hit an ignored casing and went on.
 uvec3 corners(uint id,uint tri) {
     uint i=objects[id].mesh+3u*tri;
     return objects[id].span+uvec3(indices[i],indices[i+1u],indices[i+2u]);
+}
+// Rounding can make a driver report the flat surface a ray just left, or its
+// coplanar neighbour. Such a hit does not rise from that surface with the ray.
+struct Origin { uint id; vec3 point,normal; };
+Origin left=Origin(none,vec3(0),vec3(0));
+bool inspect=false;
+bool rounding(uint id,uint tri,vec2 uv,float t,Ray r) {
+    if (id!=left.id) return false;
+    Object m=objects[id];
+    pose(m);
+    uvec3 ix=corners(id,tri);
+    vec3 local=(1.-uv.x-uv.y)*vertices[ix.x].a.xyz+uv.x*vertices[ix.y].a.xyz+uv.y*vertices[ix.z].a.xyz;
+    vec3 at=m.offset.xyz+mat3(m.x.xyz,m.y.xyz,m.z.xyz)*local;
+    vec3 up=left.normal*sign(dot(left.normal,r.o-left.point));
+    return dot(up,r.d)>0. && dot(up,at-left.point)<.5*dot(up,r.o+t*r.d-left.point);
 }
 bool covered(uint id,uint tri,vec2 q,Ray r) {
     Object m=objects[id];
@@ -28,20 +43,23 @@ bool covered(uint id,uint tri,vec2 q,Ray r) {
 // A moving draw enters the scene as a box around its whole sweep. Trace its own
 // mesh where it is right now. The packet carries that structure's address in
 // sixteen-bit parts, in the slots of the fixed dual a moving draw cannot have.
-Hit traceMoving(uint id,Ray r,float start,float end,bool anyHit) {
+// A caster the light ignores ends here, so its false hits cannot wait for a second look.
+Hit traceMoving(uint id,Ray r,float start,float end,bool ignored,bool anyHit) {
     Object m=objects[id];
     uvec4 k=uvec4(m.nx.xyz,m.ny.x);
     pose(m);
     mat3 dual=mat3(m.nx.xyz,m.ny.xyz,m.nz.xyz);
-    uint flags=abs(m.pbr.w)>1. ? gl_RayFlagsNoOpaqueEXT : gl_RayFlagsOpaqueEXT;
-    if (anyHit) flags|=gl_RayFlagsTerminateOnFirstHitEXT;
+    uint flags=inspect || (ignored && id==left.id) || abs(m.pbr.w)>1. ? gl_RayFlagsNoOpaqueEXT : gl_RayFlagsOpaqueEXT;
+    if (anyHit || ignored) flags|=gl_RayFlagsTerminateOnFirstHitEXT;
     rayQueryEXT query;
     rayQueryInitializeEXT(query,accelerationStructureEXT(k.xz|(k.yw<<16u)),flags,255u,
                           (r.o-m.offset.xyz)*dual,start,r.d*dual,end);
-    while (rayQueryProceedEXT(query))
-        if (covered(id,rayQueryGetIntersectionPrimitiveIndexEXT(query,false),
-                    rayQueryGetIntersectionBarycentricsEXT(query,false),r))
+    while (rayQueryProceedEXT(query)) {
+        uint tri=rayQueryGetIntersectionPrimitiveIndexEXT(query,false);
+        vec2 uv=rayQueryGetIntersectionBarycentricsEXT(query,false);
+        if (!rounding(id,tri,uv,rayQueryGetIntersectionTEXT(query,false),r) && covered(id,tri,uv,r))
             rayQueryConfirmIntersectionEXT(query);
+    }
     if (rayQueryGetIntersectionTypeEXT(query,true)==gl_RayQueryCommittedIntersectionNoneEXT)
         return Hit(end,vec2(0),none,none);
     return Hit(rayQueryGetIntersectionTEXT(query,true),rayQueryGetIntersectionBarycentricsEXT(query,true),
@@ -52,28 +70,45 @@ Hit traceRay(Ray r,uint mask,float start,float end,uint skip,bool anyHit) {
     if (!(end>start)) return Hit(end,vec2(0),none,none);
     rayQueryEXT query;
     uint flags=anyHit ? gl_RayFlagsTerminateOnFirstHitEXT : 0u;
-    if (skip!=0u) flags|=gl_RayFlagsNoOpaqueEXT;
+    if (skip!=0u || inspect) flags|=gl_RayFlagsNoOpaqueEXT;
     rayQueryInitializeEXT(query,scene,flags,mask,r.o,start,r.d,end);
     Hit moving=Hit(end,vec2(0),none,none);
     while (rayQueryProceedEXT(query)) {
         uint id=rayQueryGetIntersectionInstanceCustomIndexEXT(query,false);
-        if (skip!=0u && objects[id].finish.w==0. && ((uint(objects[id].offset.w)>>1)&255u)==skip) { skippedCaster=true; continue; }
+        bool ignored=skip!=0u && objects[id].finish.w==0. && ((uint(objects[id].offset.w)>>1)&255u)==skip;
         if (hasShutter && rayQueryGetIntersectionTypeEXT(query,false)==gl_RayQueryCandidateIntersectionAABBEXT) {
             float nearest=rayQueryGetIntersectionTypeEXT(query,true)==gl_RayQueryCommittedIntersectionNoneEXT ?
                 end : rayQueryGetIntersectionTEXT(query,true);
-            Hit h=traceMoving(id,r,start,nearest,anyHit);
-            if (h.id!=none) { moving=h; rayQueryGenerateIntersectionEXT(query,h.t); }
+            Hit h=traceMoving(id,r,start,nearest,ignored,anyHit);
+            if (h.id==none) continue;
+            if (ignored) skippedCaster=true;
+            else { moving=h; rayQueryGenerateIntersectionEXT(query,h.t); }
             continue;
         }
-        if (covered(id,rayQueryGetIntersectionPrimitiveIndexEXT(query,false),
-                    rayQueryGetIntersectionBarycentricsEXT(query,false),r))
-            rayQueryConfirmIntersectionEXT(query);
+        uint tri=rayQueryGetIntersectionPrimitiveIndexEXT(query,false);
+        vec2 uv=rayQueryGetIntersectionBarycentricsEXT(query,false);
+        if (!rounding(id,tri,uv,rayQueryGetIntersectionTEXT(query,false),r) && covered(id,tri,uv,r)) {
+            if (ignored) skippedCaster=true;
+            else rayQueryConfirmIntersectionEXT(query);
+        }
     }
     uint kind=rayQueryGetIntersectionTypeEXT(query,true);
     if (kind==gl_RayQueryCommittedIntersectionNoneEXT) return Hit(end,vec2(0),none,none);
     if (hasShutter && kind==gl_RayQueryCommittedIntersectionGeneratedEXT) return moving;
     return Hit(rayQueryGetIntersectionTEXT(query,true),rayQueryGetIntersectionBarycentricsEXT(query,true),
                rayQueryGetIntersectionInstanceCustomIndexEXT(query,true),rayQueryGetIntersectionPrimitiveIndexEXT(query,true));
+}
+// Only a false hit pays for a second look that checks every candidate.
+Hit traceFrom(Origin from,Ray r,uint mask,float end,uint skip,bool anyHit) {
+    left=from;
+    Hit h=traceRay(r,mask,0.,end,skip,anyHit);
+    if (h.id!=none && rounding(h.id,h.tri,h.uv,h.t,r)) {
+        inspect=true;
+        h=traceRay(r,mask,0.,end,skip,anyHit);
+        inspect=false;
+    }
+    left.id=none;
+    return h;
 }
 
 vec3 normalOf(Vertex v) { return vec3(v.a.w,v.b.xy); }
@@ -83,16 +118,16 @@ vec3 normalAt(Object m,Vertex a,Vertex b,Vertex c,vec2 uv,vec3 geometric) {
     n=unit(mat3(m.nx.xyz,m.ny.xyz,m.nz.xyz)*n);
     return dot(n,n)<.5 ? geometric : n;
 }
-vec3 visibility(Ray r,float dist,uint skip) {
+vec3 visibility(Origin from,Ray r,float dist,uint skip) {
     float end=dist*(1.-1./262144.);
     if (end<=1.e-30) return vec3(1);
-    if (!clearShadows) return vec3(traceRay(r,2u,0.,end,skip,true).id==none ? 1. : 0.);
+    if (!clearShadows) return vec3(traceFrom(from,r,2u,end,skip,true).id==none ? 1. : 0.);
     vec3 transmission=vec3(1);
     uint solid=none,seen=0u;
     float entry=0.,start=0.;
     bool automatic=cam.quality.z>0. && cam.limits.x>0. && cam.quality.y>=4.;
     for (int k=0;k<32;k++) {
-        Hit h=traceRay(r,2u,start,end,skip,false);
+        Hit h=k==0 ? traceFrom(from,r,2u,end,skip,false) : traceRay(r,2u,start,end,skip,false);
         if (h.id==none) return transmission;
         Object m=objects[h.id];
         pose(m);

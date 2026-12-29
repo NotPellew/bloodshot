@@ -171,9 +171,10 @@ test "bloodshot: two stochastic cutouts in one mesh transmit independently" {
     }
 }
 
-// Eye and placement travel together, so the edge stays on one pixel boundary
-// only if both are read at the same instant of the shutter.
-test "bloodshot: Vulkan moves the pupil and a placement on one shutter tick" {
+// When eye and placement travel together, the edge stays on one pixel boundary
+// only if both are read at the same instant of the shutter. A placement that
+// stays behind has to blur.
+test "bloodshot: Vulkan moves the camera and a placement on one shutter tick" {
     if std.os.target_os() == 1u8 { return }
     provide { Host, std.sys.SystemEnv } {
         if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
@@ -198,5 +199,12 @@ test "bloodshot: Vulkan moves the pupil and a placement on one shutter tick" {
                 }
             }
         }
+        let s = Scene3D {}
+        s.begin_shutter(open, close, Trace3D { spp: 24u32, bounces: 1u32, environment: v3(0.0, 0.0, 1.0) })
+        s.instance(panel, card, mat)
+        let px = trace_size(g, s, 48u32, 32u32)?
+        let mixed = 0u32
+        for i in 0..px.len() / 4 { if px[4 * i] > 0.0 && px[4 * i] < 1.0 { mixed += 1 } }
+        assert mixed > 32u32
     }
 }

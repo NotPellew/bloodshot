@@ -1,6 +1,6 @@
 // Anisotropic GGX VNDF, EON and Oren-Nayar diffuse, thin-film Airy reflectance,
 // and clearcoat layering. Ported from src/linux/trace/gpu/{closure,coat}.wgsl.inc
-// with exact energy and PDF parity. Included by path.comp (GLSL 460).
+// for the materials Vulkan supports. Included by path.comp (GLSL 460).
 
 struct Closure {
     vec3 f0;

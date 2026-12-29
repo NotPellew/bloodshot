@@ -30,6 +30,7 @@ struct Result { vec3 light,diff; uint id; vec4 normalZ,tintRough; float second; 
 struct Path {
     Ray ray;
     uint mask,inside;
+    Origin from;
     vec3 weight,lastGloss;
     float spread;
     bool receiver,caustic;
@@ -93,6 +94,7 @@ void glass(inout Path path,inout vec3 light,Hit h,Surface s,uint bounce,uint dep
         path.lastGloss=vec3(1);
         if (ct>0. || slab) path.receiver=false;
     }
+    path.from=Origin(h.id,s.point,s.geometric);
     path.ray=Ray(offset(s,transmit ? -s.geometric : s.geometric),d);
 }
 
@@ -106,7 +108,7 @@ void splitLamp(inout Result result,inout vec3 before,vec3 diffPart,vec3 value,fl
 
 Result integrate(Lens lens,vec2 pos,uint pixel,Net n) {
     Result result=Result(vec3(0),vec3(0),none,vec4(0,0,0,60000),vec4(1,1,1,-1),0.);
-    Path p=Path(primary(lens,pos,n),1u,none,vec3(1),vec3(0),2.*lens.slope/float(cam.size.y),false,false);
+    Path p=Path(primary(lens,pos,n),1u,none,Origin(none,vec3(0),vec3(0)),vec3(1),vec3(0),2.*lens.slope/float(cam.size.y),false,false);
     float pdf=0.,width=0.,minAlpha=0.,walked=0.,opacity=0.;
     bool fogPath=true;
     // The first surface divides later light between its diffuse and glossy lobes.
@@ -117,7 +119,7 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n) {
         uint key=depth*12u;
         bool terminal=depth==limit;
         Ray r=p.ray;
-        Hit hit=traceRay(r,p.mask,0.,far,0u,false);
+        Hit hit=traceFrom(p.from,r,p.mask,far,0u,false);
         if (hit.id==none) {
             uint back=depth==0u && cam.backdrop!=none ? pixel : none;
             result.light+=p.weight*escaped(r.d,pdf,back,terminal);
@@ -158,6 +160,7 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n) {
         if (terminal) break;
         width+=p.spread*hit.t;
         Surface s=surfaceAt(hit,r,width,depth==0u ? lens.axes : basis(r.d),depth==0u);
+        Origin from=Origin(hit.id,s.point,s.geometric);
         if (m.pbr.y!=0.) {
             vec3 em=s.emission;
             float ds=1.,ss=1.;
@@ -195,7 +198,7 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n) {
             Net probe=Net(n.seed+0x7ebf5b1du,n.index);
             float b=draw(probe,1u);
             vec3 d=basis(s.geometric)*vec3(disk(draw(probe,0u),b),sqrt(1.-b));
-            if (traceRay(Ray(offset(s,s.geometric),d),2u,0.,cam.contactRange,0u,true).id!=none)
+            if (traceFrom(from,Ray(offset(s,s.geometric),d),2u,cam.contactRange,0u,true).id!=none)
                 l.kd*=1.-cam.contactLoss;
         }
         // If the last direct estimate competes with BSDF sampling,
@@ -203,7 +206,7 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n) {
         bool sources=cam.lights!=0u || cam.envP>0.;
         bool last=depth+1u==limit && !(depth>0u && sources && l.ps+l.pc>0.);
         if (sources) {
-            Split sun=direct(s,l,n,key,last);
+            Split sun=direct(from,s,l,n,key,last);
             result.light+=p.weight*sun.total;
             if (split && depth==0u) result.diff+=p.weight*sun.diff;
         }
@@ -235,6 +238,7 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n) {
         p.spread=max(p.spread,.32*br);
         float fg=cam.tuning.w;
         if (fg>0.) minAlpha=max(minAlpha,saturate(br*(fg/(fg+1.))));
+        p.from=from;
         p.ray=Ray(offset(s,back ? -s.geometric : s.geometric),d);
     }
     if (split)

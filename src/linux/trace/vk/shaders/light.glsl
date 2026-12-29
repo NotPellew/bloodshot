@@ -360,7 +360,7 @@ LightSample proposeLight(vec3 p, float a, float b, float u) {
 
 struct Split { vec3 total, diff; };
 
-Split direct(Surface s, Closure l, Net n, uint key, bool last) {
+Split direct(Origin from, Surface s, Closure l, Net n, uint key, bool last) {
     if (cam.lights == 0u && cam.envP <= 0.0) return Split(vec3(0.0), vec3(0.0));
     vec3 u = vec3(draw(n, key + 5u), draw(n, key + 6u), draw(n, key + 7u));
     vec3 p = offset(s, s.geometric);
@@ -377,7 +377,7 @@ Split direct(Surface s, Closure l, Net n, uint key, bool last) {
     float w = (last || light.delta) ? 1.0 : balance(light.pdf, e.pdf);
     if (peak(light.power * ((w / light.pdf) * brdf)) <= 0.0) return Split(vec3(0.0), vec3(0.0));
     skippedCaster = false;
-    vec3 seen = visibility(Ray(p, light.d), light.dist, light.skip);
+    vec3 seen = visibility(from, Ray(p, light.d), light.dist, light.skip);
     // A scattered ray stops on an ignored casing, so this estimate stands alone.
     if (skippedCaster && w > 1.e-12) w = 1.0;
     vec3 power = seen * light.power * (w / light.pdf);

@@ -97,6 +97,48 @@ test "bloodshot.gpu: area and studio lights ignore matching Material3D.shadow_gr
     }
 }
 
+// A wide light close to the wall, so light and scattered rays share the estimate evenly.
+// The two halves of the moving mesh sit beyond the light's edges: the box around them
+// crosses every ray to the light, the halves themselves cross none.
+priv fn render_near_miss(present: bool) -> f32 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let halves = Mesh3D {}
+    for side in [-1.0f32, 1.0f32] {
+        let at = halves.positions.len()
+        halves.vertex(v3(3.0 * side - 0.05, -0.05, 0.0), v3(0.0, 0.0, 1.0), 0.0, 0.0)
+        halves.vertex(v3(3.0 * side + 0.05, -0.05, 0.0), v3(0.0, 0.0, 1.0), 1.0, 0.0)
+        halves.vertex(v3(3.0 * side, 3.0 * side, 0.0), v3(0.0, 0.0, 1.0), 0.5, 1.0)
+        halves.triangle(at, at + 1u64, at + 2u64)
+    }
+    let pair = g.add(move halves)
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 0.4), target: v3(0.0, 0.0, 0.0), focus_distance: 0.4, fov_y_deg: 1.0 },
+        Trace3D { sample_key: .Some(71u64), spp: 256u32, bounces: 2u32, firefly_limit: 0.0 })
+    s.instance(panel, Transform3D {}.scaled(6.0, 6.0, 1.0),
+        Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 1.0, base_ior: 1.0 })
+    if present {
+        s.moving_instance(pair, Transform3D.at(v3(0.0, 0.0, 0.5)), Transform3D.at(v3(0.0, 0.01, 0.5)),
+            Material3D { albedo: v3(0.0, 0.0, 0.0), shadow_group: 7u8 })
+    }
+    s.push_area_light(panel, AreaLight {
+        position: v3(0.0, 0.0, 1.0), target: v3(0.0, 0.0, 0.0), up: v3(0.0, 1.0, 0.0),
+        width: 4.0, height: 4.0, flux: v3(40.0, 0.0, 0.0), ignore: 7u8,
+    })
+    let px = trace_size(g, s, 8u32, 8u32)?
+    shadow_group_mean_r(px.view_of())
+}
+
+test "bloodshot.gpu: passing beside an ignored moving mesh leaves the light's MIS weight alone" {
+    provide { Host, std.sys.SystemStdio } {
+        let open = render_near_miss(false)?
+        let near = render_near_miss(true)?
+        std.sys.Stdio.eprintln("shadow_group near miss: open=$open near=$near")
+        assert open > 0.2
+        assert std.f32.abs(near - open) < open * 0.02
+    }
+}
+
 test "bloodshot.scene3d: panel light ignore packs into INST_CTL + 3 and defaults to 0" {
     let panel = MeshId { index: 0u32 }
     let s = Scene3D {}

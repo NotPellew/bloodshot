@@ -1,5 +1,5 @@
-// One instant of the open shutter. Mirrors pt_lens and at_time in the reference
-// tracer, so every backend sees the same picture at the same sample.
+// One instant of the open shutter, shared by the camera and every placement.
+// Mirrors pt_lens and at_time in the reference tracer.
 float shutter=0.;
 
 struct Lens { vec3 eye; mat3 axes; float slope,focus,radius; };

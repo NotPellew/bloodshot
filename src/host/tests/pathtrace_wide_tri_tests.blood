@@ -138,3 +138,54 @@ test "bloodshot.gpu: wide tilted triangles avoid self-shadowing across widths an
         assert ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8
     }
 }
+
+// The strip moves, so its own false hits come from a second query.
+test "bloodshot.gpu: a wide strip that a light ignores does not count as its own caster" {
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let strip = g.add(widetri_tilted_quad(200.0, 0.12, 0.0, -0.78))
+        let at = v3(0.05, 0.05, 0.05)
+        let seen = [0.0f32, 0.0]
+        for i in 0..2 {
+            let s = Scene3D {}
+            s.begin(
+                Camera3D { eye: at.add(v3(0.0, 0.0, 3.0)), target: at, focus_distance: 3.0, fov_y_deg: 0.8 },
+                Trace3D { sample_key: .Some(649u64), spp: 256u32, bounces: 2u32, firefly_limit: 0.0 },
+            )
+            s.moving_instance(strip, Transform3D.at(at), Transform3D.at(at.add(v3(0.01, 0.0, 0.0))),
+                Material3D { albedo: v3(1.0, 1.0, 1.0), roughness: 1.0, base_ior: 1.0, shadow_group: 7u8 })
+            s.push_area_light(panel, AreaLight {
+                position: at.add(v3(0.0, 0.7, 0.7)), target: at, up: v3(1.0, 0.0, 0.0),
+                width: 4.0, height: 4.0, flux: v3(40.0, 0.0, 0.0), ignore: if i == 0 { 0u8 } else { 7u8 },
+            })
+            let (mean, _, _) = widetri_stats(trace_size(g, s, 16u32, 16u32)?)
+            seen[i] = mean
+        }
+        assert seen[0] > 0.1
+        assert std.f32.abs(seen[1] - seen[0]) < seen[0] * 0.005
+    }
+}
+
+// The floor lies along an axis. On a tilted one this wide, every tracer starts
+// its rays about 0.0002 up (pt_offset) and misses what lies closer.
+test "bloodshot.gpu: a sheet just above a wide floor still shadows it" {
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        for gap in [0.0f32, 0.0001f32] {
+            let s = Scene3D {}
+            s.begin(
+                Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 5.0 },
+                Trace3D { spp: 4u32, bounces: 1u32, firefly_limit: 0.0 },
+            )
+            s.instance(panel, Transform3D {}.scaled(200.0, 200.0, 1.0), Material3D { albedo: v3(1.0, 1.0, 1.0) })
+            if gap > 0.0 {
+                s.instance(panel, Transform3D.at(v3(0.0, 0.0, gap)).scaled(4.0, 4.0, 1.0), Material3D { camera_visible: false })
+            }
+            s.directional(panel, v3(0.0, 0.0, -1.0), 0.0, v3(1.0, 1.0, 1.0))
+            let (_, low, high) = widetri_stats(trace_size(g, s, 16u32, 16u32)?)
+            if gap > 0.0 { assert high == 0.0 } else { assert low > 0.1 }
+        }
+    }
+}
