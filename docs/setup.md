@@ -257,10 +257,11 @@ that deform within the shutter, glass, sphere clouds, volume media, pass reveals
 history, reservoir reuse, probe grids, photons, participating air, mist, plumes,
 grooms, stars, terrain, regolith, pane and shell optics, subsurface scattering, fibers, fuzz, procedural detail, weathering, wetness, print and
 parallax. Auxiliary coat and occlusion maps require ordinary instances.
-Alpha maps use linear red coverage on ordinary instances, multiplied by vertex
-alpha on painted glTF meshes: a positive cutoff keeps values at or above the
-cutoff; zero samples fractional coverage. wgpu does
-not support them, so a scene that also needs another tracer falls to the CPU.
+Alpha maps run on direct Vulkan and on the CPU tracer; `auto` falls back to CPU
+when Vulkan is unavailable, and `wgpu` rejects them. Ordinary instances use linear
+red coverage, multiplied by vertex alpha on painted glTF meshes: a positive cutoff
+keeps values at or above the cutoff; zero samples fractional coverage. Holdouts
+fall back to CPU.
 
 The driver pipeline cache lives in `${XDG_CACHE_HOME:-$HOME/.cache}/bloodshot/vk-pso/`
 or `%LOCALAPPDATA%\bloodshot\vk-pso\`. Device, driver, cache UUID and path

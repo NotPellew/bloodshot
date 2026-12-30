@@ -247,15 +247,20 @@ case "$cmd" in
       "$BLOOD" lint . --frozen &&
       "$BLOOD" test frames_tests.blood --engine vm --frozen)
     if [[ $WINDOWS == 0 ]]; then
-      wand=MagickWand-7.Q16HDRI
-      if [[ $OSTYPE == linux* ]]; then wand=MagickWand-6.Q16; fi
+      if [[ $OSTYPE == linux* ]]; then
+        frames_pkgs=('libavfilter >= 11' freetype2)
+        frames_need="FFmpeg 8+ with libx264, ffprobe and freetype2"
+      else
+        frames_pkgs=('libavfilter >= 11')
+        frames_need="FFmpeg 8+ with libx264 and ffprobe"
+      fi
       if command -v ffprobe >/dev/null && command -v ffmpeg >/dev/null &&
-         command -v pkg-config >/dev/null && pkg-config --exists 'libavfilter >= 11' "$wand" &&
+         command -v pkg-config >/dev/null && pkg-config --exists "${frames_pkgs[@]}" &&
          [[ "$(ffmpeg -v error -encoders)" == *" libx264 "* ]]; then
         build_tool frames_parity
         (cd "$ROOT" && "$TOOL_BIN")
       else
-        echo "skipped movie integration tests (requires FFmpeg 8+ with libx264, ffprobe and $wand)"
+        echo "skipped movie integration tests (requires $frames_need)"
       fi
     fi
 

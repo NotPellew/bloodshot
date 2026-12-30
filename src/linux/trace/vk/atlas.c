@@ -96,7 +96,8 @@ const char *bs_vk_atlas(Vulkan *v,const World *w,uint64_t owner) {
   const Maps *m=w->maps;
   const Dome *d=w->dome;
   int sky=d ? d->source : 0;
-  if (a->owner==owner && a->version==m->version && a->sky==sky) return NULL;
+  uint64_t sky_stamp=d ? d->stamp : 0;
+  if (a->owner==owner && a->version==m->version && a->sky==sky && a->sky_stamp==sky_stamp) return NULL;
   bs_vk_free_atlas(v);
   a->offset=BS_MAP_PLANES*2*m->used;
   size_t cells=d ? (size_t)d->width*d->height : 0;
@@ -143,5 +144,6 @@ const char *bs_vk_atlas(Vulkan *v,const World *w,uint64_t owner) {
   a->owner=owner;
   a->version=m->version;
   a->sky=sky;
+  a->sky_stamp=sky_stamp;
   return NULL;
 }
