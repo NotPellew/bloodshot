@@ -225,7 +225,7 @@ static const char *expose(Vulkan *v,Exposure *e,uint64_t owner,unsigned bits) {
   if (e->light_only) {
     if (*(const uint32_t *)v->denoiser.status.host) return "Vulkan produced an invalid path sample";
     memcpy(e->output,v->read.host,n*sizeof(V4));
-    e->filtered=true;
+    e->denoised=true;
     return NULL;
   }
   // The denoiser filters diffuse and glossy light apart. Plane two is glossy.

@@ -131,10 +131,11 @@ typedef struct {
   const float *backdrop;
   V4 *output;
   V4 *glossy;
-  bool has_glossy;
+  bool has_glossy,denoised;
   // The caller needs only finished light, not the raw planes or guides. A
-  // tracer that can filter in place may, and then says so in `filtered`.
-  bool light_only,filtered;
+  // tracer that can filter in place may, and then says so in `denoised`.
+  bool light_only;
+  const V4 *denoised_out;
   Guide *guide;
   PtMedia *media;
   V *matte;
